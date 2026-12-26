@@ -29,7 +29,10 @@ use renku_deskbar::bridge::{self, DeskbarIpcCommand, ScreenInfo, TeamWindowInfo,
 use renku_deskbar::i18n::Catalog;
 use renku_deskbar::icons::{DeskbarIcon, deskbar_icon_image};
 use renku_deskbar::instance::{acquire_instance, pid_file_path};
-use renku_deskbar::menu::{MenuAppEntry, MenuSection, load_system_applications, load_system_preferences};
+use renku_deskbar::menu::{
+    MENU_SLIDE_DURATION_SECS, MenuAppEntry, MenuFolderNav, MenuSection, MenuSlideDirection,
+    eval_menu_slide, load_system_applications, load_system_preferences,
+};
 use renku_deskbar::pinned::{
     PinnedApp, PinnedSlot, PinnedStore, RunningAppEntry, merge_pinned_and_running,
 };
@@ -59,6 +62,9 @@ const HAIKU_GOLD_HEX: u32 = 0xFFCB00;
 const RENKU_BLUE_HEX: u32 = 0x336698;
 const RUBY_BADGE_HEX: u32 = 0xE5534B;
 const DRAG_THRESHOLD_PX: f32 = 10.0;
+const MENU_PANE_WIDTH: f32 = 302.0;
+const VISIBLE_MENU_ROOT_ROWS: usize = 11;
+const VISIBLE_MENU_FOLDER_ROWS: usize = 10;
 
 #[derive(Clone, Copy)]
 struct Palette {
@@ -247,6 +253,55 @@ enum PopoverMode {
 }
 
 #[derive(Clone)]
+struct MenuPaneSnapshot {
+    folder_title: Option<String>,
+    entries: Vec<MenuAppEntry>,
+    scroll_offset: usize,
+}
+
+#[derive(Clone)]
+struct MenuSlideAnim {
+    direction: MenuSlideDirection,
+    started_at: Instant,
+    outgoing: MenuPaneSnapshot,
+    frozen_progress: Option<f32>,
+}
+
+struct PreparedMenuPane {
+    folder_title: Option<String>,
+    total_entries: usize,
+    visible_rows: usize,
+    scroll_offset: usize,
+    max_scroll: usize,
+    rows: Vec<(MenuAppEntry, Option<Arc<RenderImage>>, bool)>,
+}
+
+struct MenuPaneLabels {
+    pin_short: String,
+    unpin_short: String,
+    empty_folder: String,
+}
+
+fn parse_open_menu_arg(arg: &str) -> Option<(MenuSection, Vec<String>)> {
+    if arg == "--open-menu" || arg == "--open-menu=applications" {
+        Some((MenuSection::Applications, Vec::new()))
+    } else if arg == "--open-menu=position" {
+        Some((MenuSection::Position, Vec::new()))
+    } else if arg == "--open-menu=preferences" {
+        Some((MenuSection::Preferences, Vec::new()))
+    } else if let Some(rest) = arg.strip_prefix("--open-menu=folder:") {
+        let segs: Vec<String> = rest
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        Some((MenuSection::Applications, segs))
+    } else {
+        None
+    }
+}
+
+#[derive(Clone)]
 struct PinDragState {
     from_idx: usize,
     start_x: f32,
@@ -283,7 +338,8 @@ struct SharedState {
     stale_preview_images: Vec<Arc<RenderImage>>,
     menu_apps: Vec<MenuAppEntry>,
     menu_prefs: Vec<MenuAppEntry>,
-    menu_scroll_offset: usize,
+    menu_nav: MenuFolderNav,
+    menu_slide: Option<MenuSlideAnim>,
     hover_ctrl: HoverPreviewController,
     manual_preview_lock: bool,
     popover: PopoverMode,
@@ -467,6 +523,96 @@ impl SharedState {
         self.menu_prefs = load_system_preferences();
     }
 
+    fn reset_menu_navigation(&mut self) {
+        self.menu_nav.reset();
+        self.menu_slide = None;
+    }
+
+    fn menu_root_for(&self, section: MenuSection) -> &[MenuAppEntry] {
+        match section {
+            MenuSection::Applications => &self.menu_apps,
+            MenuSection::Preferences => &self.menu_prefs,
+            MenuSection::Position => &[],
+        }
+    }
+
+    fn snapshot_active_menu_pane(&self, section: MenuSection) -> MenuPaneSnapshot {
+        let entries = self.menu_nav.resolve(self.menu_root_for(section)).to_vec();
+        MenuPaneSnapshot {
+            folder_title: self.menu_nav.current_folder().map(str::to_string),
+            entries,
+            scroll_offset: self.menu_nav.scroll_offset(),
+        }
+    }
+
+    fn prepare_menu_pane(
+        &mut self,
+        snapshot: &MenuPaneSnapshot,
+        pinned_paths: &[String],
+    ) -> PreparedMenuPane {
+        let visible_rows = if snapshot.folder_title.is_some() {
+            VISIBLE_MENU_FOLDER_ROWS
+        } else {
+            VISIBLE_MENU_ROOT_ROWS
+        };
+        let total_entries = snapshot.entries.len();
+        let max_scroll = total_entries.saturating_sub(visible_rows);
+        let scroll_offset = snapshot.scroll_offset.min(max_scroll);
+        let rows = snapshot
+            .entries
+            .iter()
+            .skip(scroll_offset)
+            .take(visible_rows)
+            .map(|e| {
+                let ic = self.icon_for(&e.path, "");
+                let is_pin = !e.is_folder && pinned_paths.iter().any(|pp| pp == &e.path);
+                (e.clone(), ic, is_pin)
+            })
+            .collect();
+        PreparedMenuPane {
+            folder_title: snapshot.folder_title.clone(),
+            total_entries,
+            visible_rows,
+            scroll_offset,
+            max_scroll,
+            rows,
+        }
+    }
+
+    fn open_menu_folder(
+        &mut self,
+        section: MenuSection,
+        folder_name: String,
+        frozen_progress: Option<f32>,
+        cx: &mut App,
+    ) {
+        let outgoing = self.snapshot_active_menu_pane(section);
+        self.menu_nav.enter_folder(folder_name);
+        self.menu_slide = Some(MenuSlideAnim {
+            direction: MenuSlideDirection::ForwardLeft,
+            started_at: Instant::now(),
+            outgoing,
+            frozen_progress,
+        });
+        self.notify_popover(cx);
+    }
+
+    fn close_menu_folder(&mut self, section: MenuSection, cx: &mut App) -> bool {
+        if self.menu_nav.is_at_root() {
+            return false;
+        }
+        let outgoing = self.snapshot_active_menu_pane(section);
+        self.menu_nav.go_back();
+        self.menu_slide = Some(MenuSlideAnim {
+            direction: MenuSlideDirection::BackRight,
+            started_at: Instant::now(),
+            outgoing,
+            frozen_progress: None,
+        });
+        self.notify_popover(cx);
+        true
+    }
+
     fn save_pins(&self) {
         let _ = self.pinned_store.save(&self.pinned_path);
     }
@@ -557,9 +703,8 @@ impl SharedState {
         }
         let _ = self.hover_ctrl.dismiss();
         self.stash_preview_thumbnails();
-        if self.menu_apps.is_empty() && self.menu_prefs.is_empty() {
-            self.refresh_menus();
-        }
+        self.refresh_menus();
+        self.reset_menu_navigation();
         let (pw, ph) = (324.0f32, 430.0f32);
         let pop_rect = compute_popover_rect(
             self.screen.bounds,
@@ -569,7 +714,6 @@ impl SharedState {
             pw,
             ph,
         );
-        self.menu_scroll_offset = 0;
         self.popover = PopoverMode::RenkuMenu {
             section: MenuSection::Applications,
             anchor_local,
@@ -624,6 +768,7 @@ impl SharedState {
         }
         let was_menu = matches!(self.popover, PopoverMode::RenkuMenu { .. });
         self.stash_preview_thumbnails();
+        self.reset_menu_navigation();
         self.popover = PopoverMode::Hidden;
         self.popover_rect = None;
         self.manual_preview_lock = false;
@@ -2278,10 +2423,353 @@ impl PopoverView {
             .into_any_element()
     }
 
+    fn build_menu_pane(
+        &self,
+        pane: &PreparedMenuPane,
+        section: MenuSection,
+        pane_tag: usize,
+        interactive: bool,
+        p: Palette,
+        labels: &MenuPaneLabels,
+    ) -> gpui::AnyElement {
+        let mut pane_col = div()
+            .flex_1()
+            .w_full()
+            .h_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden();
+
+        if let Some(title) = &pane.folder_title {
+            let mut back_row = div()
+                .id(("db-menu-back", pane_tag))
+                .w_full()
+                .h(px(28.0))
+                .px(px(6.0))
+                .rounded(px(5.0))
+                .bg(rgba(p.pill_bg_rgba))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    img(deskbar_icon_image(DeskbarIcon::ChevronLeft, 14, p.text))
+                        .w(px(14.0))
+                        .h(px(14.0))
+                        .flex_shrink_0(),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_size(px(12.5))
+                        .text_color(rgb(p.text))
+                        .child(SharedString::from(title.clone())),
+                )
+                .child(
+                    div()
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .bg(rgba(p.btn_hover_rgba))
+                        .text_size(px(10.0))
+                        .text_color(rgb(p.subtext))
+                        .flex_shrink_0()
+                        .child(SharedString::from(pane.total_entries.to_string())),
+                );
+
+            if interactive {
+                let sh_back = self.shared.clone();
+                back_row = back_row
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(p.btn_hover_rgba)))
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        cx.stop_propagation();
+                        sh_back.borrow_mut().close_menu_folder(section, cx);
+                    });
+            }
+
+            pane_col = pane_col.child(
+                div()
+                    .w_full()
+                    .pb(px(4.0))
+                    .mb(px(4.0))
+                    .border_b_1()
+                    .border_color(rgb(p.footer_sep))
+                    .flex_shrink_0()
+                    .child(back_row),
+            );
+        }
+
+        let mut list_col = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .overflow_hidden();
+
+        if pane.rows.is_empty() {
+            list_col = list_col.child(
+                div()
+                    .flex_1()
+                    .w_full()
+                    .py(px(24.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.0))
+                    .text_color(rgb(p.subtext))
+                    .child(SharedString::from(labels.empty_folder.clone())),
+            );
+        } else {
+            for (idx, (entry, icon_opt, is_pinned)) in pane.rows.iter().enumerate() {
+                let row_id = pane_tag * 1000 + idx;
+                let mut row = div()
+                    .id(("db-menu-entry", row_id))
+                    .w_full()
+                    .h(px(28.0))
+                    .px(px(8.0))
+                    .rounded(px(5.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0));
+
+                if entry.is_folder {
+                    if interactive {
+                        let folder_name = entry.name.clone();
+                        let sh = self.shared.clone();
+                        row = row
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgba(p.btn_hover_rgba)))
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                cx.stop_propagation();
+                                sh.borrow_mut().open_menu_folder(
+                                    section,
+                                    folder_name.clone(),
+                                    None,
+                                    cx,
+                                );
+                            });
+                    }
+                    let folder_icon = if let Some(ic) = icon_opt {
+                        img(ImageSource::Render(ic.clone()))
+                            .w(px(18.0))
+                            .h(px(18.0))
+                            .flex_shrink_0()
+                    } else {
+                        img(deskbar_icon_image(DeskbarIcon::Folder, 18, HAIKU_GOLD_HEX))
+                            .w(px(18.0))
+                            .h(px(18.0))
+                            .flex_shrink_0()
+                    };
+                    row = row
+                        .child(folder_icon)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_size(px(12.0))
+                                .text_color(rgb(p.text))
+                                .child(SharedString::from(entry.name.clone())),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.0))
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(rgb(p.subtext))
+                                        .child(SharedString::from(
+                                            entry.children.len().to_string(),
+                                        )),
+                                )
+                                .child(
+                                    img(deskbar_icon_image(
+                                        DeskbarIcon::ChevronRight,
+                                        12,
+                                        p.subtext,
+                                    ))
+                                    .w(px(12.0))
+                                    .h(px(12.0)),
+                                ),
+                        );
+                } else {
+                    if interactive {
+                        let path = entry.path.clone();
+                        let sh = self.shared.clone();
+                        row = row
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgba(p.btn_hover_rgba)))
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                cx.stop_propagation();
+                                let _ = bridge::launch_path(&path);
+                                sh.borrow_mut().hide_popover(cx);
+                            });
+                    }
+                    if let Some(ic) = icon_opt {
+                        row = row.child(
+                            img(ImageSource::Render(ic.clone()))
+                                .w(px(18.0))
+                                .h(px(18.0))
+                                .flex_shrink_0(),
+                        );
+                    }
+                    let is_pinned = *is_pinned;
+                    let mut pin_btn = div()
+                        .id(("db-menu-pin", row_id))
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(4.0))
+                        .bg(rgba(if is_pinned {
+                            rgb_alpha(RENKU_BLUE_HEX, 0.16)
+                        } else {
+                            0x0000_0000
+                        }))
+                        .text_size(px(10.0))
+                        .text_color(rgb(if is_pinned {
+                            RENKU_BLUE_HEX
+                        } else {
+                            p.subtext
+                        }))
+                        .flex_shrink_0()
+                        .child(SharedString::from(if is_pinned {
+                            labels.unpin_short.clone()
+                        } else {
+                            labels.pin_short.clone()
+                        }));
+
+                    if interactive {
+                        let path_pin = entry.path.clone();
+                        let name_pin = entry.name.clone();
+                        let sh_pin = self.shared.clone();
+                        pin_btn = pin_btn
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgba(p.btn_active_rgba)))
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                cx.stop_propagation();
+                                let mut s = sh_pin.borrow_mut();
+                                if is_pinned {
+                                    s.pinned_store.unpin("", &path_pin);
+                                } else {
+                                    let (sig, nm) = bridge::inspect_app_path(&path_pin)
+                                        .unwrap_or_else(|| (String::new(), name_pin.clone()));
+                                    s.pinned_store.pin(PinnedApp {
+                                        signature: sig,
+                                        path: path_pin.clone(),
+                                        display_name: nm,
+                                    });
+                                }
+                                s.save_pins();
+                                s.refresh_teams();
+                                s.notify_both(cx);
+                            });
+                    }
+
+                    row = row
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_size(px(12.0))
+                                .text_color(rgb(p.text))
+                                .child(SharedString::from(entry.name.clone())),
+                        )
+                        .child(pin_btn);
+                }
+
+                list_col = list_col.child(row);
+            }
+        }
+
+        let max_scroll = pane.max_scroll;
+        let mut scroll_wrap = div()
+            .id(("db-menu-scroll-body", pane_tag))
+            .flex_1()
+            .w_full()
+            .flex()
+            .flex_row()
+            .gap(px(4.0))
+            .overflow_hidden()
+            .child(list_col);
+
+        if interactive {
+            let sh = self.shared.clone();
+            scroll_wrap = scroll_wrap.on_scroll(move |ev: &ScrollEvent, _, cx| {
+                let dy = match ev.delta {
+                    ScrollDelta::Lines(delta) => delta.y,
+                    ScrollDelta::Pixels(delta) => f32::from(delta.y) / 24.0,
+                };
+                let mut s = sh.borrow_mut();
+                let cur = s.menu_nav.scroll_offset();
+                let next = if dy < -0.1 {
+                    (cur + 2).min(max_scroll)
+                } else if dy > 0.1 {
+                    cur.saturating_sub(2)
+                } else {
+                    cur
+                };
+                if next != cur {
+                    s.menu_nav.set_scroll_offset(next);
+                    s.notify_popover(cx);
+                }
+            });
+        }
+
+        if pane.total_entries > pane.visible_rows {
+            let track_h = if pane.folder_title.is_some() {
+                282.0f32
+            } else {
+                316.0f32
+            };
+            let thumb_h = ((pane.visible_rows as f32 / pane.total_entries as f32) * track_h)
+                .clamp(28.0, track_h);
+            let frac = if max_scroll > 0 {
+                pane.scroll_offset as f32 / max_scroll as f32
+            } else {
+                0.0
+            };
+            let thumb_top = frac * (track_h - thumb_h);
+            scroll_wrap = scroll_wrap.child(
+                div()
+                    .relative()
+                    .w(px(5.0))
+                    .h(px(track_h))
+                    .rounded(px(3.0))
+                    .bg(rgba(p.btn_hover_rgba))
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(thumb_top))
+                            .left(px(0.0))
+                            .w(px(5.0))
+                            .h(px(thumb_h))
+                            .rounded(px(3.0))
+                            .bg(rgb(p.subtext)),
+                    ),
+            );
+        }
+
+        pane_col.child(scroll_wrap).into_any_element()
+    }
+
     fn render_renku_menu(
         &self,
         section: MenuSection,
         anchor_local: ScreenRect,
+        window: &mut Window,
     ) -> gpui::AnyElement {
         let mut st = self.shared.borrow_mut();
         let p = st.palette();
@@ -2295,21 +2783,15 @@ impl PopoverView {
         let tr_prev = st.catalog.tr("Window previews").to_string();
         let tr_restart = st.catalog.tr("Restart").to_string();
         let tr_shutdown = st.catalog.tr("Shut Down").to_string();
+        let pane_labels = MenuPaneLabels {
+            pin_short: st.catalog.tr("Pin").to_string(),
+            unpin_short: st.catalog.tr("Unpin").to_string(),
+            empty_folder: st.catalog.tr("Empty folder").to_string(),
+        };
         let pos_labels: Vec<(DeskbarPosition, String)> = DeskbarPosition::ALL
             .iter()
             .map(|&pos| (pos, st.catalog.tr(pos.label_key()).to_string()))
             .collect();
-
-        const VISIBLE_MENU_ROWS: usize = 11;
-        let all_entries: Vec<MenuAppEntry> = match section {
-            MenuSection::Applications => st.menu_apps.clone(),
-            MenuSection::Preferences => st.menu_prefs.clone(),
-            MenuSection::Position => Vec::new(),
-        };
-        let total_entries = all_entries.len();
-        let max_scroll = total_entries.saturating_sub(VISIBLE_MENU_ROWS);
-        let scroll_off = st.menu_scroll_offset.min(max_scroll);
-        st.menu_scroll_offset = scroll_off;
 
         let pinned_paths: Vec<String> = st
             .pinned_store
@@ -2317,19 +2799,42 @@ impl PopoverView {
             .iter()
             .map(|a| a.path.clone())
             .collect();
-        let tr_pin_short = st.catalog.tr("Pin").to_string();
-        let tr_unpin_short = st.catalog.tr("Unpin").to_string();
-        let entries: Vec<(MenuAppEntry, Option<Arc<RenderImage>>, bool)> = all_entries
-            .into_iter()
-            .skip(scroll_off)
-            .take(VISIBLE_MENU_ROWS)
-            .map(|e| {
-                let ic = st.icon_for(&e.path, "");
-                let is_pin = pinned_paths.iter().any(|pp| pp == &e.path);
-                (e, ic, is_pin)
-            })
-            .collect();
+
+        let mut active_pane: Option<PreparedMenuPane> = None;
+        let mut slide_render: Option<(renku_deskbar::menu::MenuSlidePose, PreparedMenuPane)> = None;
+        let mut request_next_frame = false;
+
+        if section != MenuSection::Position {
+            let current_snap = st.snapshot_active_menu_pane(section);
+            let prepared = st.prepare_menu_pane(&current_snap, &pinned_paths);
+            st.menu_nav.set_scroll_offset(prepared.scroll_offset);
+            active_pane = Some(prepared);
+
+            let mut clear_slide = false;
+            if let Some(anim) = st.menu_slide.clone() {
+                let u = anim.frozen_progress.unwrap_or_else(|| {
+                    anim.started_at.elapsed().as_secs_f32() / MENU_SLIDE_DURATION_SECS
+                });
+                let pose = eval_menu_slide(anim.direction, u, MENU_PANE_WIDTH);
+                if pose.finished && anim.frozen_progress.is_none() {
+                    clear_slide = true;
+                } else {
+                    let out_pane = st.prepare_menu_pane(&anim.outgoing, &pinned_paths);
+                    slide_render = Some((pose, out_pane));
+                    if anim.frozen_progress.is_none() {
+                        request_next_frame = true;
+                    }
+                }
+            }
+            if clear_slide {
+                st.menu_slide = None;
+            }
+        }
         drop(st);
+
+        if request_next_frame {
+            window.request_animation_frame();
+        }
 
         let make_tab = |id: &'static str, label: String, tab: MenuSection| {
             let active = section == tab;
@@ -2353,7 +2858,7 @@ impl PopoverView {
                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                     cx.stop_propagation();
                     let mut s = sh.borrow_mut();
-                    s.menu_scroll_offset = 0;
+                    s.reset_menu_navigation();
                     s.popover = PopoverMode::RenkuMenu {
                         section: tab,
                         anchor_local,
@@ -2501,166 +3006,45 @@ impl PopoverView {
                         s.notify_popover(cx);
                     }),
                 ));
-        } else {
-            let mut list_col = div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .overflow_hidden();
-
-            for (idx, (entry, icon_opt, is_pinned)) in entries.into_iter().enumerate() {
-                let path = entry.path.clone();
-                let path_pin = entry.path.clone();
-                let name_pin = entry.name.clone();
-                let sh = self.shared.clone();
-                let sh_pin = self.shared.clone();
-                let mut row = div()
-                    .id(("db-menu-entry", idx))
-                    .cursor_pointer()
-                    .w_full()
-                    .h(px(28.0))
-                    .px(px(8.0))
-                    .rounded(px(5.0))
-                    .hover(|s| s.bg(rgba(p.btn_hover_rgba)))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                        cx.stop_propagation();
-                        let _ = bridge::launch_path(&path);
-                        sh.borrow_mut().hide_popover(cx);
-                    });
-                if let Some(ic) = icon_opt {
-                    row = row.child(
-                        img(ImageSource::Render(ic))
-                            .w(px(18.0))
-                            .h(px(18.0))
-                            .flex_shrink_0(),
-                    );
-                }
-                row = row
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_size(px(12.0))
-                            .text_color(rgb(p.text))
-                            .child(SharedString::from(entry.name)),
-                    )
-                    .child(
-                        div()
-                            .id(("db-menu-pin", idx))
-                            .cursor_pointer()
-                            .px(px(6.0))
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .bg(rgba(if is_pinned {
-                                rgb_alpha(RENKU_BLUE_HEX, 0.16)
-                            } else {
-                                0x0000_0000
-                            }))
-                            .hover(|s| s.bg(rgba(p.btn_active_rgba)))
-                            .text_size(px(10.0))
-                            .text_color(rgb(if is_pinned {
-                                RENKU_BLUE_HEX
-                            } else {
-                                p.subtext
-                            }))
-                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                cx.stop_propagation();
-                                let mut s = sh_pin.borrow_mut();
-                                if is_pinned {
-                                    s.pinned_store.unpin("", &path_pin);
-                                } else {
-                                    let (sig, nm) = bridge::inspect_app_path(&path_pin)
-                                        .unwrap_or_else(|| (String::new(), name_pin.clone()));
-                                    s.pinned_store.pin(PinnedApp {
-                                        signature: sig,
-                                        path: path_pin.clone(),
-                                        display_name: nm,
-                                    });
-                                }
-                                s.save_pins();
-                                s.refresh_teams();
-                                s.notify_both(cx);
-                            })
-                            .child(SharedString::from(if is_pinned {
-                                tr_unpin_short.clone()
-                            } else {
-                                tr_pin_short.clone()
-                            })),
-                    );
-                list_col = list_col.child(row);
-            }
-
-            let mut scroll_wrap = div()
-                .id("db-menu-scroll-body")
-                .flex_1()
-                .w_full()
-                .flex()
-                .flex_row()
-                .gap(px(4.0))
-                .overflow_hidden()
-                .on_scroll({
-                    let sh = self.shared.clone();
-                    move |ev: &ScrollEvent, _, cx| {
-                        let dy = match ev.delta {
-                            ScrollDelta::Lines(delta) => delta.y,
-                            ScrollDelta::Pixels(delta) => f32::from(delta.y) / 24.0,
-                        };
-                        let mut s = sh.borrow_mut();
-                        let cur = s.menu_scroll_offset;
-                        let next = if dy < -0.1 {
-                            (cur + 2).min(max_scroll)
-                        } else if dy > 0.1 {
-                            cur.saturating_sub(2)
-                        } else {
-                            cur
-                        };
-                        if next != cur {
-                            s.menu_scroll_offset = next;
-                            s.notify_popover(cx);
-                        }
-                    }
-                })
-                .child(list_col);
-
-            if total_entries > VISIBLE_MENU_ROWS {
-                let track_h = 316.0f32;
-                let thumb_h =
-                    ((VISIBLE_MENU_ROWS as f32 / total_entries as f32) * track_h).clamp(28.0, track_h);
-                let frac = if max_scroll > 0 {
-                    scroll_off as f32 / max_scroll as f32
-                } else {
-                    0.0
-                };
-                let thumb_top = frac * (track_h - thumb_h);
-                scroll_wrap = scroll_wrap.child(
+        } else if let Some(in_pane) = active_pane {
+            let incoming_el = self.build_menu_pane(&in_pane, section, 0, true, p, &pane_labels);
+            if let Some((pose, out_pane)) = slide_render {
+                let outgoing_el =
+                    self.build_menu_pane(&out_pane, section, 1, false, p, &pane_labels);
+                body = body.child(
                     div()
                         .relative()
-                        .w(px(5.0))
-                        .h(px(track_h))
-                        .rounded(px(3.0))
-                        .bg(rgba(p.btn_hover_rgba))
-                        .flex_shrink_0()
+                        .flex_1()
+                        .w_full()
+                        .overflow_hidden()
                         .child(
                             div()
                                 .absolute()
-                                .top(px(thumb_top))
-                                .left(px(0.0))
-                                .w(px(5.0))
-                                .h(px(thumb_h))
-                                .rounded(px(3.0))
-                                .bg(rgb(p.subtext)),
+                                .top(px(0.0))
+                                .bottom(px(0.0))
+                                .left(px(pose.outgoing_x))
+                                .w_full()
+                                .opacity(pose.outgoing_alpha)
+                                .flex()
+                                .flex_col()
+                                .child(outgoing_el),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .top(px(0.0))
+                                .bottom(px(0.0))
+                                .left(px(pose.incoming_x))
+                                .w_full()
+                                .opacity(pose.incoming_alpha)
+                                .flex()
+                                .flex_col()
+                                .child(incoming_el),
                         ),
                 );
+            } else {
+                body = body.child(incoming_el);
             }
-            body = body.child(scroll_wrap);
         }
 
         // Bottom power bar
@@ -2948,7 +3332,7 @@ impl Render for PopoverView {
             PopoverMode::RenkuMenu {
                 section,
                 anchor_local,
-            } => self.render_renku_menu(section, anchor_local),
+            } => self.render_renku_menu(section, anchor_local, window),
             PopoverMode::AppContext(target) => self.render_context_menu(target),
         };
         div()
@@ -2956,10 +3340,21 @@ impl Render for PopoverView {
             .track_focus(&self.focus_handle)
             .size_full()
             .on_key_down(move |ev: &KeyDownEvent, _, cx| {
-                if ev.keystroke.key.as_str() == "escape" {
-                    let mut s = sh_esc.borrow_mut();
-                    let _ = s.hover_ctrl.dismiss();
-                    s.hide_popover(cx);
+                match ev.keystroke.key.as_str() {
+                    "escape" => {
+                        let mut s = sh_esc.borrow_mut();
+                        let _ = s.hover_ctrl.dismiss();
+                        s.hide_popover(cx);
+                    }
+                    "backspace" | "left" => {
+                        let mut s = sh_esc.borrow_mut();
+                        if let PopoverMode::RenkuMenu { section, .. } = s.popover
+                            && section != MenuSection::Position
+                        {
+                            s.close_menu_folder(section, cx);
+                        }
+                    }
+                    _ => {}
                 }
             })
             .child(content)
@@ -3007,17 +3402,14 @@ fn main() {
         .position(|a| a == "--open-preview")
         .and_then(|i| args.get(i + 1))
         .cloned();
-    let open_menu_start: Option<MenuSection> = args.iter().find_map(|a| {
-        if a == "--open-menu" {
-            Some(MenuSection::Applications)
-        } else if a == "--open-menu=position" {
-            Some(MenuSection::Position)
-        } else if a == "--open-menu=preferences" {
-            Some(MenuSection::Preferences)
-        } else {
-            None
-        }
-    });
+    let open_menu_start: Option<(MenuSection, Vec<String>)> =
+        args.iter().find_map(|a| parse_open_menu_arg(a));
+    let menu_slide_progress: Option<f32> = args
+        .iter()
+        .position(|a| a == "--menu-slide-progress")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|s| s.parse::<f32>().ok())
+        .map(|v| v.clamp(0.0, 1.0));
 
     let _guard = acquire_instance(pid_file_path(preview_mode)).ok();
 
@@ -3134,7 +3526,8 @@ fn main() {
                         stale_preview_images: Vec::new(),
                         menu_apps: Vec::new(),
                         menu_prefs: Vec::new(),
-                        menu_scroll_offset: 0,
+                        menu_nav: MenuFolderNav::default(),
+                        menu_slide: None,
                         hover_ctrl: HoverPreviewController::new(),
                         manual_preview_lock: false,
                         popover: PopoverMode::Hidden,
@@ -3274,7 +3667,7 @@ fn main() {
                         st.hover_ctrl.force_open(a.clone());
                         st.open_preview_popover(a, cx);
                     }
-                } else if let Some(start_section) = open_menu_start {
+                } else if let Some((start_section, folder_path)) = open_menu_start {
                     let mut st = shared.borrow_mut();
                     st.toggle_renku_menu(ScreenRect::new(8.0, 4.0, 104.0, 36.0), cx);
                     if let PopoverMode::RenkuMenu {
@@ -3282,6 +3675,14 @@ fn main() {
                     } = st.popover
                     {
                         *section = start_section;
+                    }
+                    let last_idx = folder_path.len().saturating_sub(1);
+                    for (idx, seg) in folder_path.into_iter().enumerate() {
+                        if idx == last_idx && menu_slide_progress.is_some() {
+                            st.open_menu_folder(start_section, seg, menu_slide_progress, cx);
+                        } else {
+                            st.menu_nav.enter_folder(seg);
+                        }
                     }
                     st.notify_both(cx);
                 }
@@ -3345,5 +3746,33 @@ mod tests {
         assert_eq!(resolve_launch_mode(true, false, true), LaunchMode::ReplaceExisting);
         assert_eq!(resolve_launch_mode(true, false, false), LaunchMode::ClaimSystem);
         assert_eq!(resolve_launch_mode(true, true, true), LaunchMode::Preview);
+    }
+
+    #[test]
+    fn open_menu_arg_parses_sections_and_nested_folders() {
+        assert_eq!(
+            parse_open_menu_arg("--open-menu"),
+            Some((MenuSection::Applications, vec![]))
+        );
+        assert_eq!(
+            parse_open_menu_arg("--open-menu=preferences"),
+            Some((MenuSection::Preferences, vec![]))
+        );
+        assert_eq!(
+            parse_open_menu_arg("--open-menu=position"),
+            Some((MenuSection::Position, vec![]))
+        );
+        assert_eq!(
+            parse_open_menu_arg("--open-menu=folder:Linux"),
+            Some((MenuSection::Applications, vec!["Linux".to_string()]))
+        );
+        assert_eq!(
+            parse_open_menu_arg("--open-menu=folder:Linux/Sub"),
+            Some((
+                MenuSection::Applications,
+                vec!["Linux".to_string(), "Sub".to_string()]
+            ))
+        );
+        assert_eq!(parse_open_menu_arg("--other"), None);
     }
 }

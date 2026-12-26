@@ -31,6 +31,8 @@ pub enum DeskbarIcon {
     NotificationBell,
     Close,
     ChevronRight,
+    ChevronLeft,
+    Folder,
     PositionGlyph(DeskbarPosition),
     Power,
     Restart,
@@ -240,6 +242,21 @@ fn draw_icon(icon: DeskbarIcon, size_px: u32, fg: u32) -> AaCanvas {
         DeskbarIcon::ChevronRight => {
             c.stroke_line(s * 0.36, s * 0.24, s * 0.66, cy, stroke, fg);
             c.stroke_line(s * 0.66, cy, s * 0.36, s * 0.76, stroke, fg);
+        }
+        DeskbarIcon::ChevronLeft => {
+            c.stroke_line(s * 0.64, s * 0.24, s * 0.34, cy, stroke, fg);
+            c.stroke_line(s * 0.34, cy, s * 0.64, s * 0.76, stroke, fg);
+        }
+        DeskbarIcon::Folder => {
+            let tab_w = s * 0.38;
+            let tab_h = s * 0.14;
+            let x0 = s * 0.12;
+            let y0 = s * 0.22;
+            let w = s * 0.76;
+            let h = s * 0.56;
+            fill_rect(&mut c, x0, y0, tab_w, tab_h + 2.0, fg);
+            fill_rect(&mut c, x0, y0 + tab_h, w, h - tab_h, fg);
+            draw_rect_outline(&mut c, x0, y0 + tab_h, w, h - tab_h, stroke * 0.7, 0xA87C00);
         }
         DeskbarIcon::PositionGlyph(pos) => {
             let pad = s * 0.12;
