@@ -125,6 +125,24 @@ fn rgb_alpha(color: u32, alpha: f32) -> u32 {
     (color << 8) | a
 }
 
+fn deskbar_bar_flags(always_on_top: bool) -> WindowFlags {
+    let mut bits = WindowFlags::BORDERLESS.0 | WindowFlags::DESKBAR.0 | WindowFlags::SHADOW.0;
+    if always_on_top {
+        bits |= WindowFlags::FLOATING.0;
+    }
+    WindowFlags(bits)
+}
+
+fn deskbar_popover_flags() -> WindowFlags {
+    WindowFlags(
+        WindowFlags::BORDERLESS.0
+            | WindowFlags::FLOATING.0
+            | WindowFlags::ALL_WORKSPACES.0
+            | WindowFlags::AVOID_FOCUS.0
+            | WindowFlags::SHADOW.0,
+    )
+}
+
 fn bgra_to_render_image(width: u32, height: u32, bgra: Vec<u8>) -> Option<Arc<RenderImage>> {
     let img = RgbaImage::from_raw(width, height, bgra)?;
     Some(Arc::new(RenderImage::new(smallvec![Frame::new(img)])))
@@ -2884,12 +2902,10 @@ fn main() {
         bridge::start_watcher();
         bridge::install_deskbar_ipc(settings.position, settings.expanded, settings.always_on_top);
 
-        // Window 0: Main Concept B Deskbar (all workspaces, accept-first-click, non-draggable)
-        let mut bar_flags = WindowFlags::BORDERLESS.0 | WindowFlags::DESKBAR.0;
-        if settings.always_on_top {
-            bar_flags |= WindowFlags::FLOATING.0;
-        }
-        platform_for_run.set_next_window_flags(WindowFlags(bar_flags));
+        // Window 0: Main Concept B Deskbar (all workspaces, accept-first-click, non-draggable,
+        // native compositor drop shadow)
+        let bar_flags = deskbar_bar_flags(settings.always_on_top);
+        platform_for_run.set_next_window_flags(bar_flags);
         let bar_opts = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                 point(px(bar_rect.x), px(bar_rect.y)),
@@ -2905,11 +2921,9 @@ fn main() {
             ..Default::default()
         };
 
-        // Window 1: Pre-warmed Reusable Floating Popover (starts hidden -> 0% idle CPU!)
-        let pop_flags = WindowFlags::BORDERLESS.0
-            | WindowFlags::FLOATING.0
-            | WindowFlags::ALL_WORKSPACES.0
-            | WindowFlags::AVOID_FOCUS.0;
+        // Window 1: Pre-warmed Reusable Floating Popover (starts hidden -> 0% idle CPU!,
+        // native compositor drop shadow)
+        let pop_flags = deskbar_popover_flags();
         let pop_opts = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                 point(px(100.0), px(100.0)),
@@ -2932,7 +2946,7 @@ fn main() {
             let platform_for_bar = platform_for_run.clone();
 
             // Open Window 0 (Deskbar Bar)
-            platform_for_run.set_next_window_flags(WindowFlags(bar_flags));
+            platform_for_run.set_next_window_flags(bar_flags);
             let bar_task = cx.update(|cx| {
                 cx.open_window(bar_opts, move |window, cx| {
                     // Placeholder popover handle populated right after Window 1 opens
@@ -2984,7 +2998,7 @@ fn main() {
             // Open Window 1 (Reusable Floating Popover — hidden immediately before Frame 1)
             let shared_for_pop = shared.clone();
             let platform_for_pop = platform_for_run.clone();
-            platform_for_run.set_next_window_flags(WindowFlags(pop_flags));
+            platform_for_run.set_next_window_flags(pop_flags);
             let pop_task = cx.update(|cx| {
                 cx.open_window(pop_opts, move |window, cx| {
                     let pop_any = window.window_handle();
@@ -3085,4 +3099,31 @@ fn main() {
 
     bridge::stop_watcher();
     bridge::keep_window_previews(false);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deskbar_and_popover_enable_native_compositor_shadows() {
+        let on_top = deskbar_bar_flags(true);
+        assert!(on_top.uses_bordered_shadow_look());
+        assert_ne!(on_top.0 & WindowFlags::DESKBAR.0, 0);
+        assert_ne!(on_top.0 & WindowFlags::FLOATING.0, 0);
+        assert_ne!(on_top.0 & WindowFlags::SHADOW.0, 0);
+
+        let normal = deskbar_bar_flags(false);
+        assert!(normal.uses_bordered_shadow_look());
+        assert_ne!(normal.0 & WindowFlags::DESKBAR.0, 0);
+        assert_eq!(normal.0 & WindowFlags::FLOATING.0, 0);
+        assert_ne!(normal.0 & WindowFlags::SHADOW.0, 0);
+
+        let pop = deskbar_popover_flags();
+        assert!(pop.uses_bordered_shadow_look());
+        assert_ne!(pop.0 & WindowFlags::FLOATING.0, 0);
+        assert_ne!(pop.0 & WindowFlags::ALL_WORKSPACES.0, 0);
+        assert_ne!(pop.0 & WindowFlags::AVOID_FOCUS.0, 0);
+        assert_ne!(pop.0 & WindowFlags::SHADOW.0, 0);
+    }
 }
