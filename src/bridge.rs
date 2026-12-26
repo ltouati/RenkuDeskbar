@@ -59,6 +59,43 @@ pub struct TrayStatus {
     pub is_dark: bool,
 }
 
+impl TrayStatus {
+    /// Display bucket (`0 = muted, 1 = low, 2 = medium/high`) matching the
+    /// rendered volume speaker icon so tiny float jitter never triggers redraws.
+    pub fn volume_icon_level(&self) -> u8 {
+        if self.audio_muted || self.audio_volume <= 0.01 {
+            0
+        } else if self.audio_volume < 0.45 {
+            1
+        } else {
+            2
+        }
+    }
+
+    /// Returns `true` when two `TrayStatus` snapshots render identically on the
+    /// Deskbar (ignoring hidden `second` ticks when `!show_seconds` as well as
+    /// sub-bucket Wi-Fi RSSI / audio gain jitter).
+    pub fn visually_equal(&self, other: &Self, show_seconds: bool) -> bool {
+        let wifi_a = crate::icons::wifi_bars_from_percent(self.wifi_connected, self.wifi_signal);
+        let wifi_b = crate::icons::wifi_bars_from_percent(other.wifi_connected, other.wifi_signal);
+        wifi_a == wifi_b
+            && self.bluetooth_enabled == other.bluetooth_enabled
+            && self.audio_available == other.audio_available
+            && self.volume_icon_level() == other.volume_icon_level()
+            && self.battery_present == other.battery_present
+            && self.battery_percent == other.battery_percent
+            && self.battery_charging == other.battery_charging
+            && self.unread_notifications == other.unread_notifications
+            && self.hour == other.hour
+            && self.minute == other.minute
+            && (!show_seconds || self.second == other.second)
+            && self.weekday_sun0 == other.weekday_sun0
+            && self.day == other.day
+            && self.month == other.month
+            && self.is_dark == other.is_dark
+    }
+}
+
 impl Default for TrayStatus {
     fn default() -> Self {
         Self {
@@ -197,6 +234,15 @@ mod sys {
             out_bgra: *mut u8,
         ) -> i32;
         pub fn renku_db_query_tray_status(out: *mut DbTrayStatusRaw) -> i32;
+        pub fn renku_db_query_local_clock(
+            out_hour: *mut u8,
+            out_minute: *mut u8,
+            out_second: *mut u8,
+            out_weekday_sun0: *mut u8,
+            out_day: *mut u8,
+            out_month: *mut u8,
+            out_is_dark: *mut u8,
+        ) -> i32;
         pub fn renku_db_watcher_start() -> i32;
         pub fn renku_db_watcher_take_events() -> u32;
         pub fn renku_db_watcher_stop() -> i32;
@@ -537,6 +583,33 @@ pub fn query_tray_status() -> TrayStatus {
     }
 }
 
+/// Fast zero-IPC local clock and theme polarity update (`localtime_r` +
+/// `ui_color`), avoiding per-second Media/Network/Notification IPC polling.
+pub fn refresh_local_clock(tray: &mut TrayStatus) {
+    #[cfg(target_os = "haiku")]
+    {
+        let mut is_dark = u8::from(tray.is_dark);
+        let rc = unsafe {
+            sys::renku_db_query_local_clock(
+                &mut tray.hour,
+                &mut tray.minute,
+                &mut tray.second,
+                &mut tray.weekday_sun0,
+                &mut tray.day,
+                &mut tray.month,
+                &mut is_dark,
+            )
+        };
+        if rc == 0 {
+            tray.is_dark = is_dark != 0;
+        }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = tray;
+    }
+}
+
 pub fn start_watcher() {
     #[cfg(target_os = "haiku")]
     unsafe {
@@ -622,4 +695,39 @@ pub fn system_power(reboot: bool) {
     }
     #[cfg(not(target_os = "haiku"))]
     let _ = reboot;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_visual_equality_ignores_hidden_seconds_and_sub_bucket_jitter() {
+        let base = TrayStatus::default();
+
+        // Changing seconds when show_seconds == false must NOT trigger a redraw
+        let mut sec_only = base;
+        sec_only.second = 42;
+        assert!(base.visually_equal(&sec_only, false));
+        assert!(!base.visually_equal(&sec_only, true));
+
+        // Sub-bucket Wi-Fi RSSI & volume jitter must NOT trigger a redraw
+        let mut jitter = base;
+        jitter.wifi_signal = 74; // both 78 and 74 -> 3 bars
+        jitter.audio_volume = 0.65; // both 0.72 and 0.65 -> level 2
+        assert!(base.visually_equal(&jitter, false));
+
+        // Crossing a visual bucket (Wi-Fi bars, volume level, minute, battery, unread, theme) DOES redraw
+        let mut wifi_up = base;
+        wifi_up.wifi_signal = 85; // 4 bars
+        assert!(!base.visually_equal(&wifi_up, false));
+
+        let mut min_up = base;
+        min_up.minute = base.minute + 1;
+        assert!(!base.visually_equal(&min_up, false));
+
+        let mut dark = base;
+        dark.is_dark = !base.is_dark;
+        assert!(!base.visually_equal(&dark, false));
+    }
 }

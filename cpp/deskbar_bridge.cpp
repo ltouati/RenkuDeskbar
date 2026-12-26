@@ -1032,6 +1032,34 @@ renku_db_load_icon_bgra(const char* path, const char* sig, uint32_t dim, uint8_t
 }
 
 int32_t
+renku_db_query_local_clock(uint8_t* out_hour, uint8_t* out_minute,
+	uint8_t* out_second, uint8_t* out_weekday_sun0, uint8_t* out_day,
+	uint8_t* out_month, uint8_t* out_is_dark)
+{
+	std::time_t now = std::time(nullptr);
+	std::tm lt = {};
+	localtime_r(&now, &lt);
+	if (out_hour != nullptr)
+		*out_hour = static_cast<uint8_t>(lt.tm_hour);
+	if (out_minute != nullptr)
+		*out_minute = static_cast<uint8_t>(lt.tm_min);
+	if (out_second != nullptr)
+		*out_second = static_cast<uint8_t>(lt.tm_sec);
+	if (out_weekday_sun0 != nullptr)
+		*out_weekday_sun0 = static_cast<uint8_t>(lt.tm_wday);
+	if (out_day != nullptr)
+		*out_day = static_cast<uint8_t>(lt.tm_mday);
+	if (out_month != nullptr)
+		*out_month = static_cast<uint8_t>(lt.tm_mon + 1);
+	if (out_is_dark != nullptr && be_app != nullptr) {
+		rgb_color fg = ui_color(B_PANEL_TEXT_COLOR);
+		rgb_color bg = ui_color(B_PANEL_BACKGROUND_COLOR);
+		*out_is_dark = (fg.Brightness() > bg.Brightness()) ? 1 : 0;
+	}
+	return 0;
+}
+
+int32_t
 renku_db_query_tray_status(DbTrayStatusRaw* out)
 {
 	if (out == nullptr)
