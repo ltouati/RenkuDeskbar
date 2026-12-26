@@ -160,6 +160,7 @@ mod sys {
             out_b: *mut u8,
         ) -> i32;
         pub fn renku_db_legacy_deskbar_running() -> i32;
+        pub fn renku_db_stop_existing_deskbar() -> i32;
         pub fn renku_db_keep_previews(keep: u8) -> i32;
         pub fn renku_db_list_teams(out: *mut DbTeamRaw, max_count: i32) -> i32;
         pub fn renku_db_list_team_windows(
@@ -245,6 +246,26 @@ pub fn is_legacy_deskbar_running() -> bool {
     #[cfg(not(target_os = "haiku"))]
     {
         false
+    }
+}
+
+/// Stops any running `application/x-vnd.Be-TSKB` instance (both the
+/// `launch_daemon`-managed legacy Deskbar service and manually launched
+/// `RenkuDeskbar` processes) before claiming the system Deskbar signature.
+/// Must be invoked single-threaded prior to initializing `BApplication`.
+pub fn stop_existing_deskbar() -> bool {
+    #[cfg(target_os = "haiku")]
+    {
+        let _ = std::process::Command::new("/bin/launch_roster")
+            .args(["stop", "x-vnd.be-tskb"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        unsafe { sys::renku_db_stop_existing_deskbar() == 0 }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        true
     }
 }
 

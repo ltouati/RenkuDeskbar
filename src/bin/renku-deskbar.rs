@@ -126,11 +126,65 @@ fn rgb_alpha(color: u32, alpha: f32) -> u32 {
 }
 
 fn deskbar_bar_flags(always_on_top: bool) -> WindowFlags {
-    let mut bits = WindowFlags::BORDERLESS.0 | WindowFlags::DESKBAR.0 | WindowFlags::SHADOW.0;
+    let mut bits = WindowFlags::BORDERLESS.0
+        | WindowFlags::DESKBAR.0
+        | WindowFlags::AVOID_FOCUS.0
+        | WindowFlags::SHADOW.0;
     if always_on_top {
         bits |= WindowFlags::FLOATING.0;
     }
     WindowFlags(bits)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShellApp {
+    Spotlight,
+    MissionControl,
+    ControlCenter,
+    NotificationCenter,
+}
+
+impl ShellApp {
+    const fn binary_name(self) -> &'static str {
+        match self {
+            Self::Spotlight => "RenkuSpotLight",
+            Self::MissionControl => "RenkuMissionControl",
+            Self::ControlCenter => "RenkuControlCenter",
+            Self::NotificationCenter => "RenkuNotificationCenter",
+        }
+    }
+
+    const fn signature(self) -> &'static str {
+        match self {
+            Self::Spotlight => "application/x-vnd.RenkuOS-Spotlight",
+            Self::MissionControl => "application/x-vnd.RenkuOS-MissionControl",
+            Self::ControlCenter => "application/x-vnd.RenkuOS-ControlCenter",
+            Self::NotificationCenter => "application/x-vnd.RenkuOS-NotificationCenter",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaunchMode {
+    Preview,
+    ReplaceExisting,
+    ClaimSystem,
+}
+
+fn resolve_launch_mode(replace_flag: bool, preview_flag: bool, legacy_running: bool) -> LaunchMode {
+    if preview_flag {
+        LaunchMode::Preview
+    } else if replace_flag {
+        if legacy_running {
+            LaunchMode::ReplaceExisting
+        } else {
+            LaunchMode::ClaimSystem
+        }
+    } else if legacy_running {
+        LaunchMode::Preview
+    } else {
+        LaunchMode::ClaimSystem
+    }
 }
 
 fn deskbar_popover_flags() -> WindowFlags {
@@ -429,6 +483,15 @@ impl SharedState {
         self.popover = PopoverMode::Hidden;
         self.platform.set_window_visible(self.popover_handle, false);
         self.notify_both(cx);
+    }
+
+    /// Cancels hover previews and hides any open Deskbar popover before
+    /// launching a companion RenkuOS shell overlay so popovers never occlude
+    /// Mission Control, Spotlight, Control Center, or Notification Center.
+    fn launch_shell_overlay(&mut self, app: ShellApp, cx: &mut App) {
+        let _ = self.hover_ctrl.dismiss();
+        self.hide_popover(cx);
+        let _ = bridge::launch_shell_app(app.binary_name(), app.signature());
     }
 
     fn activate_or_launch_app(&mut self, path: &str, sig: &str, team_ids: &[i32], cx: &mut App) {
@@ -760,12 +823,13 @@ impl DeskbarView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                        bridge::launch_shell_app(
-                            "RenkuSpotlight",
-                            "application/x-vnd.RenkuOS-Spotlight",
-                        );
+                    .on_mouse_down(MouseButton::Left, {
+                        let sh = self.shared.clone();
+                        move |_, _, cx| {
+                            cx.stop_propagation();
+                            sh.borrow_mut()
+                                .launch_shell_overlay(ShellApp::Spotlight, cx);
+                        }
                     })
                     .child(
                         img(deskbar_icon_image(DeskbarIcon::Spotlight, 16, p.text))
@@ -784,12 +848,13 @@ impl DeskbarView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                        bridge::launch_shell_app(
-                            "RenkuMissionControl",
-                            "application/x-vnd.RenkuOS-MissionControl",
-                        );
+                    .on_mouse_down(MouseButton::Left, {
+                        let sh = self.shared.clone();
+                        move |_, _, cx| {
+                            cx.stop_propagation();
+                            sh.borrow_mut()
+                                .launch_shell_overlay(ShellApp::MissionControl, cx);
+                        }
                     })
                     .child(
                         img(deskbar_icon_image(DeskbarIcon::MissionControl, 16, p.text))
@@ -1117,12 +1182,13 @@ impl DeskbarView {
                     .flex_row()
                     .items_center()
                     .gap(px(8.0))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                        bridge::launch_shell_app(
-                            "RenkuControlCenter",
-                            "application/x-vnd.RenkuOS-ControlCenter",
-                        );
+                    .on_mouse_down(MouseButton::Left, {
+                        let sh = self.shared.clone();
+                        move |_, _, cx| {
+                            cx.stop_propagation();
+                            sh.borrow_mut()
+                                .launch_shell_overlay(ShellApp::ControlCenter, cx);
+                        }
                     })
                     .child(
                         img(deskbar_icon_image(
@@ -1208,12 +1274,13 @@ impl DeskbarView {
             .flex()
             .items_center()
             .justify_center()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                cx.stop_propagation();
-                bridge::launch_shell_app(
-                    "RenkuNotificationCenter",
-                    "application/x-vnd.RenkuOS-NotificationCenter",
-                );
+            .on_mouse_down(MouseButton::Left, {
+                let sh = self.shared.clone();
+                move |_, _, cx| {
+                    cx.stop_propagation();
+                    sh.borrow_mut()
+                        .launch_shell_overlay(ShellApp::NotificationCenter, cx);
+                }
             })
             .child(
                 img(deskbar_icon_image(DeskbarIcon::NotificationBell, 16, p.text))
@@ -1261,12 +1328,13 @@ impl DeskbarView {
             .items_end()
             .justify_center()
             .gap(px(1.0))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                cx.stop_propagation();
-                bridge::launch_shell_app(
-                    "RenkuNotificationCenter",
-                    "application/x-vnd.RenkuOS-NotificationCenter",
-                );
+            .on_mouse_down(MouseButton::Left, {
+                let sh = self.shared.clone();
+                move |_, _, cx| {
+                    cx.stop_propagation();
+                    sh.borrow_mut()
+                        .launch_shell_overlay(ShellApp::NotificationCenter, cx);
+                }
             })
             .child(
                 div()
@@ -1395,12 +1463,13 @@ impl DeskbarView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation();
-                                bridge::launch_shell_app(
-                                    "RenkuSpotlight",
-                                    "application/x-vnd.RenkuOS-Spotlight",
-                                );
+                            .on_mouse_down(MouseButton::Left, {
+                                let sh = self.shared.clone();
+                                move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    sh.borrow_mut()
+                                        .launch_shell_overlay(ShellApp::Spotlight, cx);
+                                }
                             })
                             .child(
                                 img(deskbar_icon_image(DeskbarIcon::Spotlight, 14, p.text))
@@ -1419,12 +1488,13 @@ impl DeskbarView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation();
-                                bridge::launch_shell_app(
-                                    "RenkuMissionControl",
-                                    "application/x-vnd.RenkuOS-MissionControl",
-                                );
+                            .on_mouse_down(MouseButton::Left, {
+                                let sh = self.shared.clone();
+                                move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    sh.borrow_mut()
+                                        .launch_shell_overlay(ShellApp::MissionControl, cx);
+                                }
                             })
                             .child(
                                 img(deskbar_icon_image(DeskbarIcon::MissionControl, 14, p.text))
@@ -1466,12 +1536,13 @@ impl DeskbarView {
                             .flex_row()
                             .items_center()
                             .gap(px(7.0))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation();
-                                bridge::launch_shell_app(
-                                    "RenkuControlCenter",
-                                    "application/x-vnd.RenkuOS-ControlCenter",
-                                );
+                            .on_mouse_down(MouseButton::Left, {
+                                let sh = self.shared.clone();
+                                move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    sh.borrow_mut()
+                                        .launch_shell_overlay(ShellApp::ControlCenter, cx);
+                                }
                             })
                             .child(
                                 img(deskbar_icon_image(
@@ -1528,12 +1599,13 @@ impl DeskbarView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation();
-                                bridge::launch_shell_app(
-                                    "RenkuNotificationCenter",
-                                    "application/x-vnd.RenkuOS-NotificationCenter",
-                                );
+                            .on_mouse_down(MouseButton::Left, {
+                                let sh = self.shared.clone();
+                                move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    sh.borrow_mut()
+                                        .launch_shell_overlay(ShellApp::NotificationCenter, cx);
+                                }
                             })
                             .child(
                                 img(deskbar_icon_image(DeskbarIcon::NotificationBell, 14, p.text))
@@ -2823,9 +2895,20 @@ impl Render for PopoverView {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let replace_mode = args.iter().any(|a| a == "--replace");
-    let preview_mode = args.iter().any(|a| a == "--preview")
-        || (!replace_mode && bridge::is_legacy_deskbar_running());
+    let replace_flag = args.iter().any(|a| a == "--replace");
+    let preview_flag = args.iter().any(|a| a == "--preview");
+    let mode = resolve_launch_mode(
+        replace_flag,
+        preview_flag,
+        bridge::is_legacy_deskbar_running(),
+    );
+    if mode == LaunchMode::ReplaceExisting && !bridge::stop_existing_deskbar() {
+        eprintln!(
+            "[RenkuDeskbar] warning: existing application/x-vnd.Be-TSKB did not stop in time; falling back to --preview"
+        );
+    }
+    let preview_mode = mode == LaunchMode::Preview
+        || (mode == LaunchMode::ReplaceExisting && bridge::is_legacy_deskbar_running());
 
     let pos_override = args
         .iter()
@@ -2983,6 +3066,7 @@ fn main() {
                 })
             });
             let bar_handle = bar_task.await.expect("failed to open Deskbar bar window");
+            platform_for_run.set_window_title(bar_handle.into(), "Deskbar");
             let shared = shared_slot
                 .borrow()
                 .as_ref()
@@ -3097,8 +3181,9 @@ fn main() {
         .detach();
     });
 
+    // Note: `app.run(...)` drops RenkuPlatform & shuts down BApplication before
+    // returning, so never call app_server APIs (`keep_window_previews`) after it!
     bridge::stop_watcher();
-    bridge::keep_window_previews(false);
 }
 
 #[cfg(test)]
@@ -3111,12 +3196,14 @@ mod tests {
         assert!(on_top.uses_bordered_shadow_look());
         assert_ne!(on_top.0 & WindowFlags::DESKBAR.0, 0);
         assert_ne!(on_top.0 & WindowFlags::FLOATING.0, 0);
+        assert_ne!(on_top.0 & WindowFlags::AVOID_FOCUS.0, 0);
         assert_ne!(on_top.0 & WindowFlags::SHADOW.0, 0);
 
         let normal = deskbar_bar_flags(false);
         assert!(normal.uses_bordered_shadow_look());
         assert_ne!(normal.0 & WindowFlags::DESKBAR.0, 0);
         assert_eq!(normal.0 & WindowFlags::FLOATING.0, 0);
+        assert_ne!(normal.0 & WindowFlags::AVOID_FOCUS.0, 0);
         assert_ne!(normal.0 & WindowFlags::SHADOW.0, 0);
 
         let pop = deskbar_popover_flags();
@@ -3125,5 +3212,29 @@ mod tests {
         assert_ne!(pop.0 & WindowFlags::ALL_WORKSPACES.0, 0);
         assert_ne!(pop.0 & WindowFlags::AVOID_FOCUS.0, 0);
         assert_ne!(pop.0 & WindowFlags::SHADOW.0, 0);
+    }
+
+    #[test]
+    fn shell_apps_match_installed_renku_binary_names_and_signatures() {
+        assert_eq!(ShellApp::Spotlight.binary_name(), "RenkuSpotLight");
+        assert_eq!(ShellApp::MissionControl.binary_name(), "RenkuMissionControl");
+        assert_eq!(ShellApp::ControlCenter.binary_name(), "RenkuControlCenter");
+        assert_eq!(
+            ShellApp::NotificationCenter.binary_name(),
+            "RenkuNotificationCenter"
+        );
+        assert_eq!(
+            ShellApp::MissionControl.signature(),
+            "application/x-vnd.RenkuOS-MissionControl"
+        );
+    }
+
+    #[test]
+    fn launch_mode_replaces_existing_deskbar_only_when_explicitly_requested() {
+        assert_eq!(resolve_launch_mode(false, false, true), LaunchMode::Preview);
+        assert_eq!(resolve_launch_mode(false, false, false), LaunchMode::ClaimSystem);
+        assert_eq!(resolve_launch_mode(true, false, true), LaunchMode::ReplaceExisting);
+        assert_eq!(resolve_launch_mode(true, false, false), LaunchMode::ClaimSystem);
+        assert_eq!(resolve_launch_mode(true, true, true), LaunchMode::Preview);
     }
 }

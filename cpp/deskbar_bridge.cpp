@@ -643,8 +643,41 @@ renku_db_legacy_deskbar_running(void)
 }
 
 int32_t
+renku_db_stop_existing_deskbar(void)
+{
+	if (be_roster == nullptr)
+		return 0;
+
+	thread_info ti;
+	team_id selfTeam = -1;
+	if (get_thread_info(find_thread(nullptr), &ti) == B_OK)
+		selfTeam = ti.team;
+
+	BList teams;
+	be_roster->GetAppList("application/x-vnd.Be-TSKB", &teams);
+	for (int32 i = 0; i < teams.CountItems(); ++i) {
+		team_id team = static_cast<team_id>(reinterpret_cast<intptr_t>(teams.ItemAt(i)));
+		if (team <= 0 || team == selfTeam)
+			continue;
+		BMessenger target(nullptr, team);
+		if (target.IsValid())
+			target.SendMessage(B_QUIT_REQUESTED);
+	}
+
+	// Wait up to 2s for registrar to release application/x-vnd.Be-TSKB
+	for (int attempt = 0; attempt < 80; ++attempt) {
+		if (!be_roster->IsRunning("application/x-vnd.Be-TSKB"))
+			return 0;
+		snooze(25000);
+	}
+	return be_roster->IsRunning("application/x-vnd.Be-TSKB") ? -1 : 0;
+}
+
+int32_t
 renku_db_keep_previews(uint8_t keep)
 {
+	if (be_app == nullptr)
+		return 0;
 	return BPrivate::keep_window_previews(keep != 0) == B_OK ? 0 : -1;
 }
 
@@ -916,7 +949,12 @@ renku_db_launch_path(const char* path)
 	if (entry.InitCheck() != B_OK || !entry.Exists() || entry.GetRef(&ref) != B_OK)
 		return -2;
 	status_t st = be_roster->Launch(&ref);
-	return (st == B_OK || st == B_ALREADY_RUNNING) ? 0 : static_cast<int32_t>(st);
+	if (st != B_OK && st != B_ALREADY_RUNNING) {
+		std::fprintf(stderr, "[RenkuDeskbar] launch_path(%s) failed: %s (0x%x)\n",
+			path, strerror(st), static_cast<unsigned>(st));
+		return static_cast<int32_t>(st);
+	}
+	return 0;
 }
 
 int32_t
@@ -925,7 +963,12 @@ renku_db_launch_signature(const char* sig)
 	if (sig == nullptr || sig[0] == '\0' || be_roster == nullptr)
 		return -1;
 	status_t st = be_roster->Launch(sig);
-	return (st == B_OK || st == B_ALREADY_RUNNING) ? 0 : static_cast<int32_t>(st);
+	if (st != B_OK && st != B_ALREADY_RUNNING) {
+		std::fprintf(stderr, "[RenkuDeskbar] launch_signature(%s) failed: %s (0x%x)\n",
+			sig, strerror(st), static_cast<unsigned>(st));
+		return static_cast<int32_t>(st);
+	}
+	return 0;
 }
 
 int32_t
