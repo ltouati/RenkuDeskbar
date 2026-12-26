@@ -12,6 +12,8 @@ pub const EV_TRAY: u32 = 1 << 1;
 pub const EV_NOTIF: u32 = 1 << 2;
 pub const EV_POWER: u32 = 1 << 3;
 pub const EV_IPC: u32 = 1 << 4;
+pub const EV_REPLICANTS: u32 = 1 << 5;
+pub const EV_TRAY_CLICK: u32 = 1 << 6;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ScreenInfo {
@@ -249,6 +251,31 @@ mod sys {
         pub fn renku_db_ipc_install(initial_loc: i32, expanded: u8, always_on_top: u8) -> i32;
         pub fn renku_db_ipc_update_state(loc: i32, expanded: u8, always_on_top: u8);
         pub fn renku_db_ipc_poll_command(out: *mut DbIpcCommandRaw) -> i32;
+        pub fn renku_db_replicant_tray_init(
+            x: f32,
+            y: f32,
+            w: f32,
+            h: f32,
+            bg_rgb: u32,
+            fg_rgb: u32,
+            vertical_wrap: u8,
+            persist_settings: u8,
+        ) -> i32;
+        pub fn renku_db_replicant_tray_configure(
+            x: f32,
+            y: f32,
+            w: f32,
+            h: f32,
+            visible: u8,
+            bg_rgb: u32,
+            fg_rgb: u32,
+            vertical_wrap: u8,
+        );
+        pub fn renku_db_replicant_tray_metrics(
+            out_count: *mut u32,
+            out_w: *mut f32,
+            out_h: *mut f32,
+        );
         pub fn renku_db_system_power(reboot: i32) -> i32;
     }
 
@@ -695,6 +722,94 @@ pub fn system_power(reboot: bool) {
     }
     #[cfg(not(target_os = "haiku"))]
     let _ = reboot;
+}
+
+/// Attaches the native Haiku `"Status"` (`BShelf`) replicant tray inside
+/// Window 0 (`"Deskbar"`) and asynchronously loads saved replicants from
+/// `/boot/home/config/settings/deskbar/replicants`.
+#[allow(clippy::too_many_arguments)]
+pub fn init_replicant_tray(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    bg_rgb: u32,
+    fg_rgb: u32,
+    vertical_wrap: bool,
+    persist_settings: bool,
+) -> bool {
+    #[cfg(target_os = "haiku")]
+    unsafe {
+        sys::renku_db_replicant_tray_init(
+            x,
+            y,
+            w,
+            h,
+            bg_rgb,
+            fg_rgb,
+            u8::from(vertical_wrap),
+            u8::from(persist_settings),
+        ) == 0
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = (x, y, w, h, bg_rgb, fg_rgb, vertical_wrap, persist_settings);
+        false
+    }
+}
+
+/// Repositions, resizes, shows/hides, and re-themes the native `"Status"`
+/// replicant tray on Window 0's own looper thread (lock-free from Rust).
+#[allow(clippy::too_many_arguments)]
+pub fn configure_replicant_tray(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    visible: bool,
+    bg_rgb: u32,
+    fg_rgb: u32,
+    vertical_wrap: bool,
+) {
+    #[cfg(target_os = "haiku")]
+    unsafe {
+        sys::renku_db_replicant_tray_configure(
+            x,
+            y,
+            w,
+            h,
+            u8::from(visible),
+            bg_rgb,
+            fg_rgb,
+            u8::from(vertical_wrap),
+        );
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = (x, y, w, h, visible, bg_rgb, fg_rgb, vertical_wrap);
+    }
+}
+
+/// Reads the live count and measured pixel footprint of the native replicants.
+pub fn query_replicant_tray_metrics() -> crate::replicants::ReplicantTrayMetrics {
+    #[cfg(target_os = "haiku")]
+    {
+        let mut count = 0u32;
+        let mut w = 0.0f32;
+        let mut h = 0.0f32;
+        unsafe {
+            sys::renku_db_replicant_tray_metrics(&mut count, &mut w, &mut h);
+        }
+        crate::replicants::ReplicantTrayMetrics {
+            count,
+            content_w: w,
+            content_h: h,
+        }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        crate::replicants::ReplicantTrayMetrics::default()
+    }
 }
 
 #[cfg(test)]

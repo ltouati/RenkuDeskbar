@@ -15,3 +15,4 @@ pub mod menu;
 pub mod pinned;
 pub mod position;
 pub mod preview;
+pub mod replicants;

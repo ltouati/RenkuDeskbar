@@ -20,6 +20,7 @@
 #include <Drivers.h>
 #include <Entry.h>
 #include <File.h>
+#include <FindDirectory.h>
 #include <InterfaceDefs.h>
 #include <Looper.h>
 #include <MediaDefs.h>
@@ -33,24 +34,31 @@
 #include <NetworkInterface.h>
 #include <NetworkNotifications.h>
 #include <NetworkRoster.h>
+#include <Node.h>
 #include <NodeInfo.h>
+#include <NodeMonitor.h>
 #include <OS.h>
 #include <ParameterWeb.h>
 #include <Path.h>
 #include <Rect.h>
 #include <Roster.h>
 #include <Screen.h>
+#include <Shelf.h>
 #include <String.h>
 #include <SupportDefs.h>
+#include <View.h>
 #include <Window.h>
 
+#include <kernel/image.h>
 #include <net/if.h>
 #include <poll.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -114,8 +122,6 @@ static const char* kBluetoothServerSig = "application/x-vnd.Haiku-bluetooth_serv
 static const bigtime_t kIpcTimeout = 350000;
 
 static const uint32 kNotifGetHistory = 'nghi';
-static const uint32 kNotifSubscribe = 'nsub';
-static const uint32 kNotifUnsubscribe = 'nuns';
 static const uint32 kNotifStateChanged = 'nsch';
 
 // Deskbar private protocol constants (DeskbarPrivate.h)
@@ -136,13 +142,39 @@ static const uint32 kMsgLocation = 'gloc';
 static const uint32 kMsgIsExpanded = 'gexp';
 static const uint32 kMsgSetLocation = 'sloc';
 static const uint32 kMsgExpand = 'sexp';
+static const uint32 kMsgItemLocation = 'iloc';
+static const uint32 kMsgRealignReplicants = 'Algn';
+
+// Internal messages dispatched asynchronously onto Window 0's RenkuReplicantTray
+static const uint32 kMsgLoadSavedReplicants = 'rldr';
+static const uint32 kMsgTrayConfigure = 'rtcf';
+
+// Layout constants mirrored 1-for-1 in src/replicants.rs
+static constexpr float kMaxReplicantWidth = 129.0f;
+static constexpr float kMaxReplicantHeight = 20.0f;
+static constexpr float kAcceptMaxHeight = 26.0f;
+static constexpr float kHorizTrayHeight = 26.0f;
+static constexpr float kHorizItemGap = 6.0f;
+static constexpr float kHorizPadX = 4.0f;
+static constexpr float kVertRowHeight = 24.0f;
+static constexpr float kVertItemGap = 6.0f;
+static constexpr float kVertRowGap = 4.0f;
+static constexpr float kVertPadX = 2.0f;
+
+static const char* kReplicantSettingsDir = "deskbar";
+static const char* kReplicantSettingsFile = "replicants";
+static const char* kReplicantPathField = "replicant_path";
+static const char* kInstantiateEntrySym = "instantiate_deskbar_entry";
+static const char* kInstantiateItemSym = "instantiate_deskbar_item";
 
 // Watcher event bitmask returned to Rust
-static constexpr uint32_t kEvApps   = 1u << 0;
-static constexpr uint32_t kEvTray   = 1u << 1;
-static constexpr uint32_t kEvNotif  = 1u << 2;
-static constexpr uint32_t kEvPower  = 1u << 3;
-static constexpr uint32_t kEvIpc    = 1u << 4;
+static constexpr uint32_t kEvApps       = 1u << 0;
+static constexpr uint32_t kEvTray       = 1u << 1;
+static constexpr uint32_t kEvNotif      = 1u << 2;
+static constexpr uint32_t kEvPower      = 1u << 3;
+static constexpr uint32_t kEvIpc        = 1u << 4;
+static constexpr uint32_t kEvReplicants = 1u << 5;
+static constexpr uint32_t kEvTrayClick  = 1u << 6;
 
 // ACPI battery ioctls
 enum {
@@ -245,8 +277,6 @@ read_acpi_ac_online(bool* outOnline)
 static std::mutex gWatcherMutex;
 static std::atomic<uint32_t> gWatcherEvents{0};
 static BLooper* gWatcherLooper = nullptr;
-static thread_id gAcWatchThread = -1;
-static int gAcStopPipe[2] = {-1, -1};
 
 class DeskbarWatcherLooper : public BLooper {
 public:
@@ -283,48 +313,7 @@ public:
 	}
 };
 
-static int32
-ac_watch_thread_fn(void* data)
-{
-	int stopFd = static_cast<int>(reinterpret_cast<intptr_t>(data));
-	BDirectory dir("/dev/power/acpi_ac");
-	BEntry entry;
-	if (dir.InitCheck() != B_OK || dir.GetNextEntry(&entry) != B_OK)
-		return 0;
-	BPath path;
-	if (entry.GetPath(&path) != B_OK)
-		return 0;
-	int acFd = open(path.Path(), O_RDONLY);
-	if (acFd < 0)
-		return 0;
-
-	struct pollfd fds[2];
-	fds[0].fd = acFd;
-	fds[0].events = POLLIN;
-	fds[1].fd = stopFd;
-	fds[1].events = POLLIN;
-
-	for (;;) {
-		fds[0].revents = 0;
-		fds[1].revents = 0;
-		int rc = poll(fds, 2, -1);
-		if (rc <= 0)
-			continue;
-		if ((fds[1].revents & (POLLIN | POLLHUP | POLLERR)) != 0)
-			break;
-		if ((fds[0].revents & POLLIN) != 0) {
-			uint8_t statusByte = 0;
-			(void)read(acFd, &statusByte, 1);
-			gWatcherEvents.fetch_or(kEvPower, std::memory_order_release);
-		}
-		if ((fds[0].revents & (POLLHUP | POLLERR)) != 0)
-			break;
-	}
-	close(acFd);
-	return 0;
-}
-
-// BDeskbar IPC protocol state & BMessageFilter on be_app
+// BDeskbar IPC protocol state & native Haiku BShelf replicant tray
 struct DeskbarIpcCommand {
 	int32_t kind;   // 1=SetLocation, 2=Expand, 3=AlwaysOnTop, 4=AutoRaise, 5=AutoHide
 	int32_t value;
@@ -337,10 +326,996 @@ static bool gIpcExpanded = true;
 static bool gIpcAlwaysOnTop = true;
 static bool gIpcAutoRaise = false;
 static bool gIpcAutoHide = false;
-static int32_t gNextTrayId = 1;
-static std::unordered_map<int32_t, std::string> gTrayItems;
 static std::deque<DeskbarIpcCommand> gIpcCommands;
 static BMessageFilter* gDeskbarFilter = nullptr;
+static BMessenger gTrayMessenger;
+
+static std::mutex gTrayMetricsMutex;
+static uint32_t gTrayCount = 0;
+static float gTrayContentW = 0.0f;
+static float gTrayContentH = 0.0f;
+
+static rgb_color
+rgb_from_hex(uint32_t hex)
+{
+	rgb_color c;
+	c.red = static_cast<uint8>((hex >> 16) & 0xFFu);
+	c.green = static_cast<uint8>((hex >> 8) & 0xFFu);
+	c.blue = static_cast<uint8>(hex & 0xFFu);
+	c.alpha = 255;
+	return c;
+}
+
+class RenkuReplicantTray;
+
+class TrayClickFilter : public BMessageFilter {
+public:
+	explicit TrayClickFilter(BView* tray)
+		:
+		BMessageFilter(B_ANY_DELIVERY, B_ANY_SOURCE, B_MOUSE_DOWN),
+		fTray(tray)
+	{
+	}
+
+	filter_result Filter(BMessage* /*message*/, BHandler** target) override
+	{
+		if (fTray != nullptr && target != nullptr && *target != nullptr) {
+			BView* view = dynamic_cast<BView*>(*target);
+			for (BView* cur = view; cur != nullptr; cur = cur->Parent()) {
+				if (cur == fTray) {
+					gWatcherEvents.fetch_or(kEvTrayClick, std::memory_order_release);
+					break;
+				}
+			}
+		}
+		return B_DISPATCH_MESSAGE;
+	}
+
+private:
+	BView* fTray;
+};
+
+class RenkuReplicantShelf : public BShelf {
+public:
+	explicit RenkuReplicantShelf(RenkuReplicantTray* parent);
+	~RenkuReplicantShelf() override = default;
+
+	void MessageReceived(BMessage* message) override;
+	bool CanAcceptReplicantView(BRect frame, BView* view,
+		BMessage* message) const override;
+	BPoint AdjustReplicantBy(BRect frame, BMessage* message) const override;
+
+private:
+	RenkuReplicantTray* fParent;
+};
+
+class RenkuReplicantTray : public BView {
+public:
+	RenkuReplicantTray(BRect frame, rgb_color barBg, rgb_color barFg,
+		bool verticalWrap, bool persistSettings)
+		:
+		BView(frame, "Status", B_FOLLOW_NONE,
+			B_WILL_DRAW | B_FRAME_EVENTS | B_FULL_UPDATE_ON_RESIZE),
+		fShelf(nullptr),
+		fClickFilter(nullptr),
+		fBarBg(barBg),
+		fBarFg(barFg),
+		fVerticalWrap(verticalWrap),
+		fWrapWidth(std::max(64.0f, frame.Width() + 1.0f)),
+		fPersistSettings(persistSettings),
+		fLoadedInitial(false),
+		fContentW(0.0f),
+		fContentH(0.0f)
+	{
+		SetViewColor(fBarBg);
+		SetLowColor(fBarBg);
+		SetHighColor(fBarFg);
+		fShelf = new (std::nothrow) RenkuReplicantShelf(this);
+	}
+
+	~RenkuReplicantTray() override
+	{
+		delete fShelf;
+		fShelf = nullptr;
+	}
+
+	void AttachedToWindow() override
+	{
+		BView::AttachedToWindow();
+		SetViewColor(fBarBg);
+		SetLowColor(fBarBg);
+		SetHighColor(fBarFg);
+		SetDrawingMode(B_OP_COPY);
+
+		if (Window() != nullptr) {
+			Window()->SetPulseRate(1000000);
+			if (fClickFilter == nullptr) {
+				fClickFilter = new (std::nothrow) TrayClickFilter(this);
+				if (fClickFilter != nullptr)
+					Window()->AddCommonFilter(fClickFilter);
+			}
+			{
+				std::lock_guard<std::mutex> lock(gIpcMutex);
+				gTrayMessenger = BMessenger(this, Window());
+			}
+			if (!fLoadedInitial) {
+				fLoadedInitial = true;
+				Window()->PostMessage(kMsgLoadSavedReplicants, this);
+			}
+		}
+	}
+
+	void DetachedFromWindow() override
+	{
+		{
+			std::lock_guard<std::mutex> lock(gIpcMutex);
+			gTrayMessenger = BMessenger();
+		}
+		if (Window() != nullptr) {
+			stop_watching(this, Window());
+			if (fClickFilter != nullptr) {
+				Window()->RemoveCommonFilter(fClickFilter);
+				delete fClickFilter;
+				fClickFilter = nullptr;
+			}
+		}
+		fItems.clear();
+		{
+			std::lock_guard<std::mutex> lock(gTrayMetricsMutex);
+			gTrayCount = 0;
+			gTrayContentW = 0.0f;
+			gTrayContentH = 0.0f;
+		}
+		BView::DetachedFromWindow();
+	}
+
+	void Draw(BRect updateRect) override
+	{
+		SetHighColor(fBarBg);
+		FillRect(updateRect);
+		SetHighColor(fBarFg);
+	}
+
+	bool AcceptAddon(BRect replicantFrame, BMessage* message)
+	{
+		if (message == nullptr)
+			return false;
+		float h = replicantFrame.Height() + 1.0f;
+		if (h > kAcceptMaxHeight)
+			return false;
+		message->RemoveName("_pjp_loc");
+		message->AddPoint("_pjp_loc", BPoint(kHorizPadX, 2.0f));
+		return true;
+	}
+
+	status_t ItemInfo(int32 id, const char** outName) const
+	{
+		if (id < 0 || outName == nullptr)
+			return B_BAD_VALUE;
+		int32 index = -1;
+		int32 foundId = -1;
+		BView* view = _ViewAt(&index, &foundId, id, false);
+		if (view != nullptr && view->Name() != nullptr) {
+			*outName = view->Name();
+			return B_OK;
+		}
+		return B_ERROR;
+	}
+
+	status_t ItemInfo(const char* name, int32* outId) const
+	{
+		if (name == nullptr || name[0] == '\0' || outId == nullptr)
+			return B_BAD_VALUE;
+		int32 index = -1;
+		BView* view = _ViewAt(&index, outId, name);
+		return view != nullptr ? B_OK : B_ERROR;
+	}
+
+	status_t ItemInfo(int32 index, const char** outName, int32* outId) const
+	{
+		if (index < 0 || outName == nullptr || outId == nullptr || fShelf == nullptr)
+			return B_BAD_VALUE;
+		BView* view = nullptr;
+		uint32 uid = 0;
+		fShelf->ReplicantAt(index, &view, &uid, nullptr);
+		if (view != nullptr && view->Name() != nullptr) {
+			*outName = view->Name();
+			*outId = static_cast<int32>(uid);
+			return B_OK;
+		}
+		return B_ERROR;
+	}
+
+	bool IconExists(int32 target, bool byIndex = false) const
+	{
+		int32 index = -1;
+		int32 id = -1;
+		return _ViewAt(&index, &id, target, byIndex) != nullptr && index >= 0;
+	}
+
+	bool IconExists(const char* name) const
+	{
+		if (name == nullptr || name[0] == '\0')
+			return false;
+		int32 index = -1;
+		int32 id = -1;
+		return _ViewAt(&index, &id, name) != nullptr && index >= 0;
+	}
+
+	int32 ReplicantCount() const
+	{
+		return fShelf != nullptr ? fShelf->CountReplicants() : 0;
+	}
+
+	void RemoveIcon(int32 target, bool byIndex = false)
+	{
+		if (target < 0 || fShelf == nullptr)
+			return;
+		int32 index = -1;
+		int32 id = -1;
+		BView* view = _ViewAt(&index, &id, target, byIndex);
+		if (view != nullptr && index >= 0) {
+			_RemoveRecord(id);
+			fShelf->DeleteReplicant(index);
+			RealignReplicants();
+			_PublishMetrics(true);
+			Invalidate();
+		}
+	}
+
+	void RemoveIcon(const char* name)
+	{
+		if (name == nullptr || name[0] == '\0' || fShelf == nullptr)
+			return;
+		int32 index = -1;
+		int32 id = -1;
+		BView* view = _ViewAt(&index, &id, name);
+		if (view != nullptr && index >= 0) {
+			_RemoveRecord(id);
+			fShelf->DeleteReplicant(index);
+			RealignReplicants();
+			_PublishMetrics(true);
+			Invalidate();
+		}
+	}
+
+	void RealignReplicants()
+	{
+		if (fShelf == nullptr)
+			return;
+		int32 count = fShelf->CountReplicants();
+		if (count <= 0) {
+			fContentW = 0.0f;
+			fContentH = 0.0f;
+			return;
+		}
+
+		float padX = fVerticalWrap ? kVertPadX : kHorizPadX;
+		float itemGap = fVerticalWrap ? kVertItemGap : kHorizItemGap;
+		float rowH = fVerticalWrap ? kVertRowHeight : kHorizTrayHeight;
+		float rowGap = fVerticalWrap ? kVertRowGap : 0.0f;
+		float maxRowW = fVerticalWrap ? std::max(fWrapWidth, 64.0f) : 100000.0f;
+
+		float cursorX = padX;
+		int32 rowIdx = 0;
+		float maxUsedW = 0.0f;
+
+		for (int32 i = 0; i < count; ++i) {
+			BView* view = nullptr;
+			fShelf->ReplicantAt(i, &view);
+			if (view == nullptr)
+				continue;
+
+			BRect fr = view->Frame();
+			float rw = std::max(1.0f, fr.Width() + 1.0f);
+			float rh = std::max(1.0f, fr.Height() + 1.0f);
+
+			if (fVerticalWrap && cursorX > padX && (cursorX + rw + padX) > maxRowW) {
+				rowIdx++;
+				cursorX = padX;
+			}
+
+			float rowY = static_cast<float>(rowIdx) * (rowH + rowGap);
+			float y = rowY + std::floor(std::max(0.0f, (rowH - rh) * 0.5f));
+			BPoint targetPt(std::floor(cursorX), y);
+			if (fr.LeftTop() != targetPt)
+				view->MoveTo(targetPt);
+
+			maxUsedW = std::max(maxUsedW, cursorX + rw + padX);
+			cursorX += rw + itemGap;
+		}
+
+		fContentW = std::ceil(maxUsedW);
+		fContentH = std::ceil(
+			static_cast<float>(rowIdx + 1) * rowH + static_cast<float>(rowIdx) * rowGap);
+	}
+
+	void MessageReceived(BMessage* message) override
+	{
+		if (message == nullptr)
+			return;
+		switch (message->what) {
+			case kMsgLoadSavedReplicants:
+				_InitAddOnSupport();
+				return;
+
+			case kMsgTrayConfigure:
+				_HandleConfigure(message);
+				return;
+
+			case kMsgRealignReplicants:
+				RealignReplicants();
+				_PublishMetrics(false);
+				Invalidate();
+				return;
+
+			case B_NODE_MONITOR:
+				_HandleNodeMonitor(message);
+				return;
+
+			case kMsgAddAddOn: {
+				entry_ref ref;
+				status_t err = B_BAD_VALUE;
+				int32 id = -1;
+				if (message->FindRef("addon", &ref) == B_OK) {
+					BEntry entry(&ref, true);
+					if (entry.InitCheck() == B_OK && entry.Exists())
+						err = _LoadAddOn(&entry, &id, true);
+					else
+						err = B_ENTRY_NOT_FOUND;
+				}
+				if (message->IsSourceWaiting()) {
+					BMessage reply(B_REPLY);
+					if (err == B_OK)
+						reply.AddInt32("id", id);
+					reply.AddInt32("error", err);
+					message->SendReply(&reply);
+				}
+				return;
+			}
+
+			case kMsgAddView: {
+				status_t err = B_BAD_VALUE;
+				int32 id = -1;
+				BMessage* archive = new (std::nothrow) BMessage();
+				if (archive != nullptr) {
+					if (message->FindMessage("view", archive) == B_OK) {
+						err = _AddIcon(archive, &id, nullptr, nullptr);
+						if (err != B_OK)
+							delete archive;
+					} else {
+						delete archive;
+					}
+				} else {
+					err = B_NO_MEMORY;
+				}
+				if (message->IsSourceWaiting()) {
+					BMessage reply(B_REPLY);
+					if (err == B_OK)
+						reply.AddInt32("id", id);
+					reply.AddInt32("error", err);
+					message->SendReply(&reply);
+				}
+				return;
+			}
+
+			case kMsgRemoveItem: {
+				int32 id = -1;
+				const char* name = nullptr;
+				if (message->FindInt32("id", &id) == B_OK)
+					RemoveIcon(id);
+				else if (message->FindString("name", &name) == B_OK && name != nullptr)
+					RemoveIcon(name);
+				return;
+			}
+
+			case kMsgHasItem: {
+				bool exists = false;
+				int32 id = -1;
+				const char* name = nullptr;
+				if (message->FindInt32("id", &id) == B_OK)
+					exists = IconExists(id);
+				else if (message->FindString("name", &name) == B_OK && name != nullptr)
+					exists = IconExists(name);
+				if (message->IsSourceWaiting()) {
+					BMessage reply(B_REPLY);
+					reply.AddBool("exists", exists);
+					message->SendReply(&reply);
+				}
+				return;
+			}
+
+			case kMsgGetItemInfo: {
+				BMessage reply(B_REPLY);
+				int32 id = -1;
+				const char* name = nullptr;
+				if (message->FindInt32("id", &id) == B_OK) {
+					const char* foundName = nullptr;
+					if (ItemInfo(id, &foundName) == B_OK && foundName != nullptr)
+						reply.AddString("name", foundName);
+				} else if (message->FindString("name", &name) == B_OK && name != nullptr) {
+					int32 foundId = -1;
+					if (ItemInfo(name, &foundId) == B_OK)
+						reply.AddInt32("id", foundId);
+				}
+				if (message->IsSourceWaiting())
+					message->SendReply(&reply);
+				return;
+			}
+
+			case kMsgCountItems: {
+				if (message->IsSourceWaiting()) {
+					BMessage reply(B_REPLY);
+					reply.AddInt32("count", ReplicantCount());
+					message->SendReply(&reply);
+				}
+				return;
+			}
+
+			case kMsgMaxItemSize: {
+				if (message->IsSourceWaiting()) {
+					BMessage reply(B_REPLY);
+					reply.AddFloat("width", kMaxReplicantWidth);
+					reply.AddFloat("height", kMaxReplicantHeight);
+					message->SendReply(&reply);
+				}
+				return;
+			}
+
+			case kMsgItemLocation: {
+				BMessage reply(B_REPLY);
+				int32 id = -1;
+				const char* name = nullptr;
+				int32 index = -1;
+				int32 foundId = -1;
+				BView* view = nullptr;
+				if (message->FindInt32("id", &id) == B_OK)
+					view = _ViewAt(&index, &foundId, id, false);
+				else if (message->FindString("name", &name) == B_OK && name != nullptr)
+					view = _ViewAt(&index, &foundId, name);
+				if (view != nullptr)
+					reply.AddRect("frame", ConvertToScreen(view->Frame()));
+				if (message->IsSourceWaiting())
+					message->SendReply(&reply);
+				return;
+			}
+
+			default:
+				BView::MessageReceived(message);
+				break;
+		}
+	}
+
+private:
+	struct ReplicantRecord {
+		int32 id = -1;
+		bool isAddOn = false;
+		entry_ref entryRef;
+		node_ref nodeRef;
+		std::string path;
+	};
+
+	BView* _ViewAt(int32* outIndex, int32* outId, int32 target, bool byIndex) const
+	{
+		if (outIndex != nullptr)
+			*outIndex = -1;
+		if (fShelf == nullptr)
+			return nullptr;
+		BView* view = nullptr;
+		if (byIndex) {
+			uint32 uid = 0;
+			if (fShelf->ReplicantAt(target, &view, &uid) != nullptr && view != nullptr) {
+				if (outIndex != nullptr)
+					*outIndex = target;
+				if (outId != nullptr)
+					*outId = static_cast<int32>(uid);
+				return view;
+			}
+			return nullptr;
+		}
+		int32 count = fShelf->CountReplicants();
+		for (int32 i = count - 1; i >= 0; --i) {
+			uint32 uid = 0;
+			fShelf->ReplicantAt(i, &view, &uid);
+			if (static_cast<int32>(uid) == target && view != nullptr) {
+				if (outIndex != nullptr)
+					*outIndex = i;
+				if (outId != nullptr)
+					*outId = static_cast<int32>(uid);
+				return view;
+			}
+		}
+		return nullptr;
+	}
+
+	BView* _ViewAt(int32* outIndex, int32* outId, const char* name) const
+	{
+		if (outIndex != nullptr)
+			*outIndex = -1;
+		if (outId != nullptr)
+			*outId = -1;
+		if (fShelf == nullptr || name == nullptr || name[0] == '\0')
+			return nullptr;
+		int32 count = fShelf->CountReplicants();
+		for (int32 i = count - 1; i >= 0; --i) {
+			BView* view = nullptr;
+			uint32 uid = 0;
+			fShelf->ReplicantAt(i, &view, &uid);
+			if (view != nullptr && view->Name() != nullptr
+				&& std::strcmp(name, view->Name()) == 0) {
+				if (outIndex != nullptr)
+					*outIndex = i;
+				if (outId != nullptr)
+					*outId = static_cast<int32>(uid);
+				return view;
+			}
+		}
+		return nullptr;
+	}
+
+	bool _HasNodeRef(const node_ref& nodeRef) const
+	{
+		for (const auto& item : fItems) {
+			if (item.nodeRef == nodeRef)
+				return true;
+		}
+		return false;
+	}
+
+	void _ApplyThemeToReplicant(BView* view)
+	{
+		if (view == nullptr)
+			return;
+		if ((view->Flags() & B_TRANSPARENT_BACKGROUND) == 0
+			&& view->ViewColor() != B_TRANSPARENT_COLOR) {
+			view->SetViewColor(fBarBg);
+			view->SetLowColor(fBarBg);
+		}
+		view->Invalidate();
+	}
+
+	void _ApplyThemeToAll()
+	{
+		SetViewColor(fBarBg);
+		SetLowColor(fBarBg);
+		SetHighColor(fBarFg);
+		if (fShelf != nullptr) {
+			int32 count = fShelf->CountReplicants();
+			for (int32 i = 0; i < count; ++i) {
+				BView* view = nullptr;
+				fShelf->ReplicantAt(i, &view);
+				_ApplyThemeToReplicant(view);
+			}
+		}
+		Invalidate();
+	}
+
+	void _HandleConfigure(BMessage* message)
+	{
+		float x = 0.0f, y = 0.0f, w = 0.0f, h = 0.0f;
+		bool visible = false;
+		uint32 bgHex = 0, fgHex = 0;
+		bool verticalWrap = fVerticalWrap;
+
+		message->FindFloat("x", &x);
+		message->FindFloat("y", &y);
+		message->FindFloat("w", &w);
+		message->FindFloat("h", &h);
+		message->FindBool("visible", &visible);
+		message->FindUInt32("bg_rgb", &bgHex);
+		message->FindUInt32("fg_rgb", &fgHex);
+		message->FindBool("vertical_wrap", &verticalWrap);
+
+		rgb_color nextBg = rgb_from_hex(bgHex);
+		rgb_color nextFg = rgb_from_hex(fgHex);
+		bool themeChanged = (nextBg != fBarBg || nextFg != fBarFg);
+		fBarBg = nextBg;
+		fBarFg = nextFg;
+
+		bool wrapChanged = (verticalWrap != fVerticalWrap);
+		float nextWrapW = verticalWrap ? std::max(64.0f, w) : fWrapWidth;
+		if (verticalWrap && std::fabs(nextWrapW - fWrapWidth) >= 1.0f) {
+			fWrapWidth = nextWrapW;
+			wrapChanged = true;
+		}
+		fVerticalWrap = verticalWrap;
+
+		if (visible && w >= 1.0f && h >= 1.0f) {
+			BRect cur = Frame();
+			float targetW = std::max(0.0f, w - 1.0f);
+			float targetH = std::max(0.0f, h - 1.0f);
+			if (std::fabs(cur.left - x) >= 0.5f || std::fabs(cur.top - y) >= 0.5f)
+				MoveTo(x, y);
+			if (std::fabs(cur.Width() - targetW) >= 0.5f
+				|| std::fabs(cur.Height() - targetH) >= 0.5f) {
+				ResizeTo(targetW, targetH);
+			}
+			if (IsHidden(this))
+				Show();
+		} else {
+			if (!IsHidden(this))
+				Hide();
+		}
+
+		if (wrapChanged) {
+			RealignReplicants();
+			_PublishMetrics(false);
+		}
+		if (themeChanged) {
+			_ApplyThemeToAll();
+		} else if (visible) {
+			Invalidate();
+		}
+	}
+
+	void _PublishMetrics(bool forceNotify)
+	{
+		uint32_t cnt = static_cast<uint32_t>(std::max<int32>(0, ReplicantCount()));
+		bool changed = forceNotify;
+		{
+			std::lock_guard<std::mutex> lock(gTrayMetricsMutex);
+			if (gTrayCount != cnt
+				|| std::fabs(gTrayContentW - fContentW) >= 0.5f
+				|| std::fabs(gTrayContentH - fContentH) >= 0.5f) {
+				changed = true;
+			}
+			gTrayCount = cnt;
+			gTrayContentW = fContentW;
+			gTrayContentH = fContentH;
+		}
+		if (changed)
+			gWatcherEvents.fetch_or(kEvReplicants, std::memory_order_release);
+	}
+
+	bool _SettingsPath(BPath* outPath, bool createDir) const
+	{
+		if (outPath == nullptr)
+			return false;
+		if (find_directory(B_USER_SETTINGS_DIRECTORY, outPath) != B_OK)
+			return false;
+		if (outPath->Append(kReplicantSettingsDir) != B_OK)
+			return false;
+		if (createDir)
+			mkdir(outPath->Path(), 0755);
+		return outPath->Append(kReplicantSettingsFile) == B_OK;
+	}
+
+	void _SaveSettings()
+	{
+		if (!fPersistSettings)
+			return;
+		BPath path;
+		if (!_SettingsPath(&path, true))
+			return;
+		BString tmpPath;
+		tmpPath.SetToFormat("%s.tmp.%d", path.Path(), static_cast<int>(getpid()));
+		BFile file(tmpPath.String(), B_READ_WRITE | B_CREATE_FILE | B_ERASE_FILE);
+		if (file.InitCheck() != B_OK)
+			return;
+		if (fAddOnSettings.Flatten(&file) == B_OK) {
+			file.Sync();
+			file.Unset();
+			if (rename(tmpPath.String(), path.Path()) != 0)
+				unlink(tmpPath.String());
+		} else {
+			file.Unset();
+			unlink(tmpPath.String());
+		}
+	}
+
+	void _InitAddOnSupport()
+	{
+		BPath path;
+		if (_SettingsPath(&path, false)) {
+			BFile file(path.Path(), B_READ_ONLY);
+			if (file.InitCheck() == B_OK && fAddOnSettings.Unflatten(&file) == B_OK) {
+				BString repPath;
+				for (int32 i = 0;
+					fAddOnSettings.FindString(kReplicantPathField, i, &repPath) == B_OK;
+					++i) {
+					BEntry entry(repPath.String(), true);
+					if (entry.InitCheck() == B_OK && entry.Exists()) {
+						int32 id = -1;
+						status_t st = _LoadAddOn(&entry, &id, false);
+						if (st != B_OK) {
+							std::fprintf(stderr,
+								"[RenkuDeskbar] replicant load skipped (%s): %s\n",
+								repPath.String(), strerror(st));
+						}
+					}
+				}
+			}
+		}
+		RealignReplicants();
+		_PublishMetrics(true);
+		_ApplyThemeToAll();
+	}
+
+	status_t _LoadAddOn(BEntry* entry, int32* outId, bool addToSettings)
+	{
+		if (entry == nullptr)
+			return B_BAD_VALUE;
+
+		node_ref nodeRef;
+		if (entry->GetNodeRef(&nodeRef) == B_OK && _HasNodeRef(nodeRef))
+			return B_NAME_IN_USE;
+
+		BPath path;
+		status_t status = entry->GetPath(&path);
+		if (status != B_OK)
+			return status;
+
+		image_id image = load_add_on(path.Path());
+		if (image < B_OK)
+			return image;
+
+		BView* (*entryFn)(image_id, const entry_ref*, float, float) = nullptr;
+		BView* (*itemFn)(float, float) = nullptr;
+		BView* view = nullptr;
+
+		entry_ref ref;
+		entry->GetRef(&ref);
+
+		if (get_image_symbol(image, kInstantiateEntrySym, B_SYMBOL_TYPE_TEXT,
+				reinterpret_cast<void**>(&entryFn)) >= B_OK
+			&& entryFn != nullptr) {
+			view = (*entryFn)(image, &ref, kMaxReplicantWidth, kMaxReplicantHeight);
+		} else if (get_image_symbol(image, kInstantiateItemSym, B_SYMBOL_TYPE_TEXT,
+				reinterpret_cast<void**>(&itemFn)) >= B_OK
+			&& itemFn != nullptr) {
+			view = (*itemFn)(kMaxReplicantWidth, kMaxReplicantHeight);
+		} else {
+			unload_add_on(image);
+			return B_ERROR;
+		}
+
+		if (view == nullptr || IconExists(view->Name())) {
+			delete view;
+			unload_add_on(image);
+			return view == nullptr ? B_ERROR : B_NAME_IN_USE;
+		}
+
+		BMessage* data = new (std::nothrow) BMessage();
+		if (data == nullptr) {
+			delete view;
+			unload_add_on(image);
+			return B_NO_MEMORY;
+		}
+		status = view->Archive(data);
+		delete view;
+		if (status != B_OK) {
+			delete data;
+			unload_add_on(image);
+			return status;
+		}
+
+		int32 id = -1;
+		status = _AddIcon(data, &id, &ref, path.Path());
+		if (status != B_OK) {
+			delete data;
+			return status;
+		}
+		if (outId != nullptr)
+			*outId = id;
+
+		if (addToSettings && fPersistSettings) {
+			bool alreadySaved = false;
+			BString saved;
+			for (int32 i = 0;
+				fAddOnSettings.FindString(kReplicantPathField, i, &saved) == B_OK;
+				++i) {
+				if (saved == path.Path()) {
+					alreadySaved = true;
+					break;
+				}
+			}
+			if (!alreadySaved) {
+				fAddOnSettings.AddString(kReplicantPathField, path.Path());
+				_SaveSettings();
+			}
+		}
+
+		return B_OK;
+	}
+
+	status_t _AddIcon(BMessage* archive, int32* outId, const entry_ref* addOn,
+		const char* addOnPath)
+	{
+		if (archive == nullptr || fShelf == nullptr)
+			return B_BAD_VALUE;
+
+		const char* archivedName = nullptr;
+		if (archive->FindString("_name", &archivedName) == B_OK
+			&& archivedName != nullptr && IconExists(archivedName)) {
+			return B_NAME_IN_USE;
+		}
+
+		entry_ref ref;
+		bool haveRef = false;
+		if (addOn != nullptr) {
+			ref = *addOn;
+			haveRef = true;
+		} else {
+			const char* signature = nullptr;
+			if (archive->FindString("add_on", &signature) == B_OK
+				&& signature != nullptr && be_roster != nullptr
+				&& be_roster->FindApp(signature, &ref) == B_OK) {
+				haveRef = true;
+			}
+		}
+
+		node_ref nodeRef = {};
+		if (haveRef) {
+			BEntry resolved(&ref, true);
+			if (resolved.InitCheck() == B_OK) {
+				resolved.GetNodeRef(&nodeRef);
+				resolved.GetRef(&ref);
+			}
+		}
+
+		if (archive->what == B_ARCHIVED_OBJECT)
+			archive->what = 0;
+
+		status_t status = fShelf->AddReplicant(archive, BPoint(1, 1));
+		if (status != B_OK)
+			return status;
+
+		int32 count = fShelf->CountReplicants();
+		BView* view = nullptr;
+		uint32 uid = 0;
+		fShelf->ReplicantAt(count - 1, &view, &uid, nullptr);
+		int32 assignedId = static_cast<int32>(uid);
+		if (outId != nullptr)
+			*outId = assignedId;
+
+		_ApplyThemeToReplicant(view);
+
+		ReplicantRecord rec;
+		rec.id = assignedId;
+		rec.isAddOn = (addOn != nullptr);
+		if (haveRef)
+			rec.entryRef = ref;
+		rec.nodeRef = nodeRef;
+		if (addOnPath != nullptr)
+			rec.path = addOnPath;
+		fItems.push_back(std::move(rec));
+
+		if (addOn != nullptr && nodeRef.node != 0 && Window() != nullptr)
+			watch_node(&nodeRef, B_WATCH_NAME | B_WATCH_ATTR, this, Window());
+
+		RealignReplicants();
+		_PublishMetrics(true);
+		Invalidate();
+		return B_OK;
+	}
+
+	void _RemoveRecord(int32 id)
+	{
+		for (auto it = fItems.begin(); it != fItems.end(); ++it) {
+			if (it->id != id)
+				continue;
+			if (it->isAddOn) {
+				if (Window() != nullptr && it->nodeRef.node != 0)
+					watch_node(&it->nodeRef, B_STOP_WATCHING, this, Window());
+				if (fPersistSettings) {
+					BString targetPath(it->path.c_str());
+					if (targetPath.IsEmpty()) {
+						BPath p(&it->entryRef);
+						if (p.InitCheck() == B_OK)
+							targetPath = p.Path();
+					}
+					if (!targetPath.IsEmpty()) {
+						BString stored;
+						for (int32 i = 0;
+							fAddOnSettings.FindString(kReplicantPathField, i, &stored)
+								== B_OK;
+							++i) {
+							if (stored == targetPath) {
+								fAddOnSettings.RemoveData(kReplicantPathField, i);
+								_SaveSettings();
+								break;
+							}
+						}
+					}
+				}
+			}
+			fItems.erase(it);
+			break;
+		}
+	}
+
+	void _HandleNodeMonitor(BMessage* message)
+	{
+		int32 opcode = 0;
+		if (message->FindInt32("opcode", &opcode) != B_OK)
+			return;
+		if (opcode == B_ENTRY_REMOVED) {
+			node_ref nodeRef = {};
+			if (message->FindInt32("device", &nodeRef.device) == B_OK
+				&& message->FindInt64("node", &nodeRef.node) == B_OK) {
+				for (auto& item : fItems) {
+					if (item.nodeRef == nodeRef) {
+						if (be_roster != nullptr && be_roster->IsRunning(&item.entryRef))
+							break;
+						int32 rid = item.id;
+						RemoveIcon(rid);
+						break;
+					}
+				}
+			}
+		}
+	}
+
+	RenkuReplicantShelf* fShelf;
+	TrayClickFilter* fClickFilter;
+	std::vector<ReplicantRecord> fItems;
+	BMessage fAddOnSettings;
+	rgb_color fBarBg;
+	rgb_color fBarFg;
+	bool fVerticalWrap;
+	float fWrapWidth;
+	bool fPersistSettings;
+	bool fLoadedInitial;
+	float fContentW;
+	float fContentH;
+};
+
+RenkuReplicantShelf::RenkuReplicantShelf(RenkuReplicantTray* parent)
+	:
+	BShelf(parent, false, "DeskbarShelf"),
+	fParent(parent)
+{
+	SetAllowsZombies(false);
+}
+
+void
+RenkuReplicantShelf::MessageReceived(BMessage* message)
+{
+	if (message != nullptr && message->what == B_DELETE_PROPERTY && fParent != nullptr) {
+		BMessage repspec;
+		for (int32 i = 0; message->FindMessage("specifiers", i, &repspec) == B_OK; ++i) {
+			const char* prop = nullptr;
+			if (repspec.FindString("property", &prop) == B_OK
+				&& prop != nullptr && std::strcmp(prop, "Replicant") == 0) {
+				int32 idx = -1;
+				const char* nm = nullptr;
+				if (repspec.FindInt32("index", &idx) == B_OK) {
+					int32 id = -1;
+					const char* outNm = nullptr;
+					if (fParent->ItemInfo(idx, &outNm, &id) == B_OK)
+						fParent->RemoveIcon(id);
+					return;
+				} else if (repspec.FindString("name", &nm) == B_OK && nm != nullptr) {
+					fParent->RemoveIcon(nm);
+					return;
+				}
+			}
+		}
+	}
+	BShelf::MessageReceived(message);
+}
+
+bool
+RenkuReplicantShelf::CanAcceptReplicantView(BRect frame, BView* view,
+	BMessage* message) const
+{
+	if (view == nullptr || fParent == nullptr)
+		return false;
+	if (view->ResizingMode() != B_FOLLOW_NONE)
+		view->SetResizingMode(B_FOLLOW_NONE);
+	return fParent->AcceptAddon(frame, message);
+}
+
+BPoint
+RenkuReplicantShelf::AdjustReplicantBy(BRect frame, BMessage* message) const
+{
+	BPoint pt(kHorizPadX, 2.0f);
+	if (message != nullptr) {
+		message->FindPoint("_pjp_loc", &pt);
+		message->RemoveName("_pjp_loc");
+	}
+	return pt - frame.LeftTop();
+}
 
 class DeskbarProtocolFilter : public BMessageFilter {
 public:
@@ -466,97 +1441,38 @@ public:
 				return B_SKIP_MESSAGE;
 			}
 			case kMsgAddAddOn:
-			case kMsgAddView: {
-				std::string itemName;
-				entry_ref ref;
-				const char* nm = nullptr;
-				if (message->FindRef("addon", &ref) == B_OK)
-					itemName = ref.name;
-				else if (message->FindString("name", &nm) == B_OK && nm != nullptr)
-					itemName = nm;
-				int32 assigned = -1;
+			case kMsgAddView:
+			case kMsgHasItem:
+			case kMsgGetItemInfo:
+			case kMsgCountItems:
+			case kMsgMaxItemSize:
+			case kMsgRemoveItem:
+			case kMsgItemLocation: {
+				// Forward asynchronously onto Window 0's RenkuReplicantTray so be_app
+				// is never blocked while add-ons instantiate or invoke BDeskbar APIs.
+				BMessenger target;
 				{
 					std::lock_guard<std::mutex> lock(gIpcMutex);
-					assigned = gNextTrayId++;
-					if (itemName.empty())
-						itemName = "tray_" + std::to_string(assigned);
-					gTrayItems[assigned] = itemName;
+					target = gTrayMessenger;
 				}
-				BMessage reply(B_REPLY);
-				reply.AddInt32("id", assigned);
-				reply.AddInt32("error", B_OK);
-				message->SendReply(&reply);
-				return B_SKIP_MESSAGE;
-			}
-			case kMsgHasItem: {
-				bool exists = false;
-				int32 id = -1;
-				const char* nm = nullptr;
-				std::lock_guard<std::mutex> lock(gIpcMutex);
-				if (message->FindInt32("id", &id) == B_OK) {
-					exists = (gTrayItems.find(id) != gTrayItems.end());
-				} else if (message->FindString("name", &nm) == B_OK && nm != nullptr) {
-					for (const auto& kv : gTrayItems) {
-						if (kv.second == nm) {
-							exists = true;
-							break;
-						}
+				if (target.IsValid()
+					&& target.SendMessage(message, static_cast<BHandler*>(nullptr),
+						kIpcTimeout) == B_OK) {
+					return B_SKIP_MESSAGE;
+				}
+				if (message->IsSourceWaiting()) {
+					BMessage reply(B_REPLY);
+					if (message->what == kMsgMaxItemSize) {
+						reply.AddFloat("width", kMaxReplicantWidth);
+						reply.AddFloat("height", kMaxReplicantHeight);
+					} else if (message->what == kMsgCountItems) {
+						reply.AddInt32("count", 0);
+					} else if (message->what == kMsgHasItem) {
+						reply.AddBool("exists", false);
+					} else if (message->what == kMsgAddAddOn || message->what == kMsgAddView) {
+						reply.AddInt32("error", B_ERROR);
 					}
-				}
-				BMessage reply(B_REPLY);
-				reply.AddBool("exists", exists);
-				message->SendReply(&reply);
-				return B_SKIP_MESSAGE;
-			}
-			case kMsgGetItemInfo: {
-				BMessage reply(B_REPLY);
-				int32 id = -1;
-				const char* nm = nullptr;
-				std::lock_guard<std::mutex> lock(gIpcMutex);
-				if (message->FindInt32("id", &id) == B_OK) {
-					auto it = gTrayItems.find(id);
-					if (it != gTrayItems.end())
-						reply.AddString("name", it->second.c_str());
-				} else if (message->FindString("name", &nm) == B_OK && nm != nullptr) {
-					for (const auto& kv : gTrayItems) {
-						if (kv.second == nm) {
-							reply.AddInt32("id", kv.first);
-							break;
-						}
-					}
-				}
-				message->SendReply(&reply);
-				return B_SKIP_MESSAGE;
-			}
-			case kMsgCountItems: {
-				BMessage reply(B_REPLY);
-				{
-					std::lock_guard<std::mutex> lock(gIpcMutex);
-					reply.AddInt32("count", static_cast<int32>(gTrayItems.size()));
-				}
-				message->SendReply(&reply);
-				return B_SKIP_MESSAGE;
-			}
-			case kMsgMaxItemSize: {
-				BMessage reply(B_REPLY);
-				reply.AddFloat("width", 129.0f);
-				reply.AddFloat("height", 20.0f);
-				message->SendReply(&reply);
-				return B_SKIP_MESSAGE;
-			}
-			case kMsgRemoveItem: {
-				int32 id = -1;
-				const char* nm = nullptr;
-				std::lock_guard<std::mutex> lock(gIpcMutex);
-				if (message->FindInt32("id", &id) == B_OK) {
-					gTrayItems.erase(id);
-				} else if (message->FindString("name", &nm) == B_OK && nm != nullptr) {
-					for (auto it = gTrayItems.begin(); it != gTrayItems.end(); ) {
-						if (it->second == nm)
-							it = gTrayItems.erase(it);
-						else
-							++it;
-					}
+					message->SendReply(&reply);
 				}
 				return B_SKIP_MESSAGE;
 			}
@@ -1242,46 +2158,6 @@ renku_db_watcher_start(void)
 		be_roster->StartWatching(target,
 			B_REQUEST_LAUNCHED | B_REQUEST_QUIT | B_REQUEST_ACTIVATED);
 	}
-	start_watching_network(
-		B_WATCH_NETWORK_INTERFACE_CHANGES
-			| B_WATCH_NETWORK_LINK_CHANGES
-			| B_WATCH_NETWORK_WLAN_CHANGES,
-		target);
-
-	status_t mediaErr = B_ERROR;
-	BMediaRoster* mr = BMediaRoster::Roster(&mediaErr);
-	if (mr != nullptr && mediaErr == B_OK) {
-		mr->StartWatching(target);
-		media_node mixer;
-		if (mr->GetAudioMixer(&mixer) == B_OK) {
-			mr->StartWatching(target, mixer, B_MEDIA_NEW_PARAMETER_VALUE);
-			mr->StartWatching(target, mixer, B_MEDIA_WEB_CHANGED);
-			mr->ReleaseNode(mixer);
-		}
-	}
-
-	BMessenger notifServer(kNotificationServerSig);
-	if (notifServer.IsValid()) {
-		BMessage sub(kNotifSubscribe);
-		sub.AddMessenger("target", target);
-		BMessage reply;
-		notifServer.SendMessage(&sub, &reply, kIpcTimeout, kIpcTimeout);
-	}
-
-	if (pipe(gAcStopPipe) == 0) {
-		thread_id tid = spawn_thread(ac_watch_thread_fn, "renku_db_ac_watch",
-			B_LOW_PRIORITY,
-			reinterpret_cast<void*>(static_cast<intptr_t>(gAcStopPipe[0])));
-		if (tid >= 0) {
-			gAcWatchThread = tid;
-			resume_thread(tid);
-		} else {
-			close(gAcStopPipe[0]);
-			close(gAcStopPipe[1]);
-			gAcStopPipe[0] = -1;
-			gAcStopPipe[1] = -1;
-		}
-	}
 
 	gWatcherLooper = looper;
 	return 0;
@@ -1297,29 +2173,10 @@ int32_t
 renku_db_watcher_stop(void)
 {
 	std::lock_guard<std::mutex> guard(gWatcherMutex);
-	if (gAcStopPipe[1] >= 0) {
-		uint8_t b = 1;
-		(void)write(gAcStopPipe[1], &b, 1);
-	}
-	if (gAcWatchThread >= 0) {
-		status_t exitCode = 0;
-		wait_for_thread(gAcWatchThread, &exitCode);
-		gAcWatchThread = -1;
-	}
-	if (gAcStopPipe[0] >= 0) { close(gAcStopPipe[0]); gAcStopPipe[0] = -1; }
-	if (gAcStopPipe[1] >= 0) { close(gAcStopPipe[1]); gAcStopPipe[1] = -1; }
-
 	if (gWatcherLooper != nullptr) {
 		BMessenger target(nullptr, gWatcherLooper);
 		if (be_roster != nullptr)
 			be_roster->StopWatching(target);
-		stop_watching_network(target);
-		BMessenger notifServer(kNotificationServerSig);
-		if (notifServer.IsValid()) {
-			BMessage unsub(kNotifUnsubscribe);
-			unsub.AddMessenger("target", target);
-			notifServer.SendMessage(&unsub);
-		}
 		if (gWatcherLooper->Lock())
 			gWatcherLooper->Quit();
 		gWatcherLooper = nullptr;
@@ -1372,6 +2229,103 @@ renku_db_ipc_poll_command(DbIpcCommandRaw* out)
 	out->value = cmd.value;
 	out->flag = cmd.flag;
 	return 1;
+}
+
+int32_t
+renku_db_replicant_tray_init(float x, float y, float w, float h,
+	uint32_t bg_rgb, uint32_t fg_rgb, uint8_t vertical_wrap,
+	uint8_t persist_settings)
+{
+	if (be_app == nullptr)
+		return -1;
+
+	BWindow* deskbarWindow = nullptr;
+	if (be_app->Lock()) {
+		int32 count = be_app->CountWindows();
+		for (int32 i = 0; i < count; ++i) {
+			BWindow* win = be_app->WindowAt(i);
+			if (win != nullptr && win->Title() != nullptr
+				&& std::strcmp(win->Title(), "Deskbar") == 0) {
+				deskbarWindow = win;
+				break;
+			}
+		}
+		if (deskbarWindow == nullptr && count > 0)
+			deskbarWindow = be_app->WindowAt(0);
+		be_app->Unlock();
+	}
+	if (deskbarWindow == nullptr)
+		return -2;
+
+	if (!deskbarWindow->Lock())
+		return -3;
+
+	BView* existing = deskbarWindow->FindView("Status");
+	if (existing != nullptr) {
+		deskbarWindow->Unlock();
+		return 0;
+	}
+
+	BView* surface = deskbarWindow->FindView("renku_gpui_surface");
+	if (surface == nullptr)
+		surface = deskbarWindow->ChildAt(0);
+	if (surface == nullptr) {
+		deskbarWindow->Unlock();
+		return -4;
+	}
+
+	float initW = std::max(1.0f, w);
+	float initH = std::max(1.0f, h);
+	BRect frame(x, y, x + initW - 1.0f, y + initH - 1.0f);
+	auto* tray = new (std::nothrow) RenkuReplicantTray(frame,
+		rgb_from_hex(bg_rgb), rgb_from_hex(fg_rgb),
+		vertical_wrap != 0, persist_settings != 0);
+	if (tray == nullptr) {
+		deskbarWindow->Unlock();
+		return -5;
+	}
+
+	// Start hidden until saved replicants finish loading and Rust places the exact frame
+	tray->Hide();
+	surface->AddChild(tray);
+	deskbarWindow->Unlock();
+	return 0;
+}
+
+void
+renku_db_replicant_tray_configure(float x, float y, float w, float h,
+	uint8_t visible, uint32_t bg_rgb, uint32_t fg_rgb, uint8_t vertical_wrap)
+{
+	BMessenger target;
+	{
+		std::lock_guard<std::mutex> lock(gIpcMutex);
+		target = gTrayMessenger;
+	}
+	if (!target.IsValid())
+		return;
+
+	BMessage msg(kMsgTrayConfigure);
+	msg.AddFloat("x", x);
+	msg.AddFloat("y", y);
+	msg.AddFloat("w", w);
+	msg.AddFloat("h", h);
+	msg.AddBool("visible", visible != 0);
+	msg.AddUInt32("bg_rgb", bg_rgb);
+	msg.AddUInt32("fg_rgb", fg_rgb);
+	msg.AddBool("vertical_wrap", vertical_wrap != 0);
+	target.SendMessage(&msg, static_cast<BHandler*>(nullptr), kIpcTimeout);
+}
+
+void
+renku_db_replicant_tray_metrics(uint32_t* out_count, float* out_w, float* out_h)
+{
+	std::lock_guard<std::mutex> lock(gTrayMetricsMutex);
+	if (out_count != nullptr)
+		*out_count = gTrayCount;
+	if (out_w != nullptr)
+		*out_w = gTrayContentW;
+	if (out_h != nullptr)
+		*out_h = gTrayContentH;
 }
 
 int32_t

@@ -223,6 +223,26 @@ pub fn compute_bar_rect(
     pinned_count: usize,
     running_count: usize,
 ) -> ScreenRect {
+    compute_bar_rect_with_tray_height(
+        screen,
+        position,
+        expanded,
+        pinned_count,
+        running_count,
+        crate::replicants::VERTICAL_ROW_HEIGHT,
+    )
+}
+
+/// Computes the Deskbar screen rectangle while accounting for the live height
+/// of the multi-row native replicant tray in vertical positions.
+pub fn compute_bar_rect_with_tray_height(
+    screen: ScreenRect,
+    position: DeskbarPosition,
+    expanded: bool,
+    pinned_count: usize,
+    running_count: usize,
+    vertical_tray_content_h: f32,
+) -> ScreenRect {
     let sw = screen.w.max(640.0);
     let sh = screen.h.max(400.0);
     match position {
@@ -238,8 +258,9 @@ pub fn compute_bar_rect(
         | DeskbarPosition::LeftBottom
         | DeskbarPosition::RightBottom => {
             let w = VERTICAL_BAR_WIDTH.min(sw * 0.35);
+            let status_h = crate::replicants::vertical_status_tray_height(vertical_tray_content_h);
             let h = if expanded {
-                // Snug fit: header (40) + status tray (54) + pinned grid + optional running rows
+                // Snug fit: header (40) + status tray (clock + replicants) + pinned grid + optional running rows
                 let pin_rows = pinned_count.div_ceil(4).max(1) as f32;
                 let pins_h = pin_rows * 38.0 + (pin_rows - 1.0) * 4.0 + 16.0;
                 let run_h = if running_count > 0 {
@@ -248,11 +269,11 @@ pub fn compute_bar_rect(
                 } else {
                     0.0
                 };
-                let desired = 40.0 + 54.0 + pins_h + run_h;
+                let desired = crate::replicants::VERTICAL_HEADER_HEIGHT + status_h + pins_h + run_h;
                 desired.clamp(VERTICAL_MIN_HEIGHT, sh)
             } else {
                 // Compact corner mode: header + tray + single row of pinned icons
-                let desired: f32 = 44.0 + 56.0 + 58.0;
+                let desired: f32 = crate::replicants::VERTICAL_HEADER_HEIGHT + status_h + 58.0;
                 desired.clamp(140.0, sh)
             };
             let x = if position.is_left() {
@@ -425,6 +446,36 @@ mod tests {
         );
         let with_apps = compute_bar_rect(SCREEN, DeskbarPosition::RightTop, true, 6, 2);
         assert!(with_apps.h >= snug.h + 68.0 && with_apps.h <= snug.h + 88.0);
+    }
+
+    #[test]
+    fn vertical_rail_expands_for_multi_row_replicant_trays() {
+        let one_row = compute_bar_rect_with_tray_height(
+            SCREEN,
+            DeskbarPosition::RightTop,
+            true,
+            6,
+            0,
+            24.0,
+        );
+        let two_rows = compute_bar_rect_with_tray_height(
+            SCREEN,
+            DeskbarPosition::RightTop,
+            true,
+            6,
+            0,
+            52.0,
+        );
+        let empty_tray = compute_bar_rect_with_tray_height(
+            SCREEN,
+            DeskbarPosition::RightTop,
+            true,
+            6,
+            0,
+            0.0,
+        );
+        assert!((two_rows.h - one_row.h - 28.0).abs() < 0.01);
+        assert!(empty_tray.h < one_row.h);
     }
 
     #[test]

@@ -27,20 +27,26 @@ use gpui_renku::{RenkuPlatform, WindowFlags};
 use image::{Frame, RgbaImage};
 use renku_deskbar::bridge::{self, DeskbarIpcCommand, ScreenInfo, TeamWindowInfo, TrayStatus};
 use renku_deskbar::i18n::Catalog;
-use renku_deskbar::icons::{DeskbarIcon, deskbar_icon_image, wifi_bars_from_percent};
+use renku_deskbar::icons::{DeskbarIcon, deskbar_icon_image};
 use renku_deskbar::instance::{acquire_instance, pid_file_path};
 use renku_deskbar::menu::{MenuAppEntry, MenuSection, load_system_applications, load_system_preferences};
 use renku_deskbar::pinned::{
     PinnedApp, PinnedSlot, PinnedStore, RunningAppEntry, merge_pinned_and_running,
 };
 use renku_deskbar::position::{
-    DeskbarPosition, DeskbarSettings, ScreenRect, compute_bar_rect, compute_popover_rect,
+    DeskbarPosition, DeskbarSettings, ScreenRect, compute_bar_rect_with_tray_height,
+    compute_popover_rect,
 };
 use renku_deskbar::preview::{
     HoverPreviewController, HoverTransition, MAX_PREVIEW_CARDS, PREVIEW_CARD_GAP, PREVIEW_CARD_H,
     PREVIEW_CARD_W, PREVIEW_PADDING, PointerPopoverAction, PreviewAnchor,
     compute_preview_popover_size, evaluate_global_pointer, reconcile_anchor_with_pointer,
     rect_contains, truncate_title,
+};
+use renku_deskbar::replicants::{
+    HORIZONTAL_TRAY_HEIGHT, ReplicantTrayMetrics, VERTICAL_CLOCK_ROW_HEIGHT,
+    VERTICAL_HEADER_HEIGHT, VERTICAL_STATUS_GAP_Y, VERTICAL_STATUS_PADDING_Y, clock_box_width,
+    compute_tray_frame_horizontal, compute_tray_frame_vertical, vertical_status_tray_height,
 };
 use smallvec::smallvec;
 use std::cell::RefCell;
@@ -52,7 +58,6 @@ use std::time::{Duration, Instant};
 const HAIKU_GOLD_HEX: u32 = 0xFFCB00;
 const RENKU_BLUE_HEX: u32 = 0x336698;
 const RUBY_BADGE_HEX: u32 = 0xE5534B;
-const BATTERY_GREEN_HEX: u32 = 0x3FB950;
 const DRAG_THRESHOLD_PX: f32 = 10.0;
 
 #[derive(Clone, Copy)]
@@ -139,6 +144,7 @@ fn deskbar_bar_flags(always_on_top: bool) -> WindowFlags {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
 enum ShellApp {
     Spotlight,
     MissionControl,
@@ -269,6 +275,8 @@ struct SharedState {
     popover_rect: Option<ScreenRect>,
     last_mouse_buttons: u32,
     tray: TrayStatus,
+    replicants: ReplicantTrayMetrics,
+    last_tray_config: Option<(ScreenRect, bool, u32, u32, bool)>,
     force_dark: Option<bool>,
     catalog: Catalog,
     icon_cache: HashMap<String, Option<Arc<RenderImage>>>,
@@ -282,7 +290,6 @@ struct SharedState {
     pin_drag: Option<PinDragState>,
     last_tick: Instant,
     last_clock_refresh: Instant,
-    last_tray_poll: Instant,
     last_apps_refresh: Instant,
 }
 
@@ -307,48 +314,109 @@ impl SharedState {
         img
     }
 
+    fn recompute_bar_frame(&mut self) -> bool {
+        let next_rect = compute_bar_rect_with_tray_height(
+            self.screen.bounds,
+            self.settings.position,
+            self.settings.expanded,
+            self.pinned_slots.len(),
+            self.running_apps.len(),
+            self.replicants.content_h,
+        );
+        let moved = (next_rect.x - self.bar_rect.x).abs() >= 1.0
+            || (next_rect.y - self.bar_rect.y).abs() >= 1.0
+            || (next_rect.w - self.bar_rect.w).abs() >= 1.0
+            || (next_rect.h - self.bar_rect.h).abs() >= 1.0;
+        if moved {
+            self.bar_rect = next_rect;
+            self.platform.set_window_frame(
+                self.bar_handle,
+                next_rect.x,
+                next_rect.y,
+                next_rect.w.round() as u32,
+                next_rect.h.round() as u32,
+            );
+        }
+        moved
+    }
+
+    fn sync_replicant_tray(&mut self) {
+        let p = self.palette();
+        let pos = self.settings.position;
+        let vertical = pos.is_vertical();
+        let frame = if vertical {
+            compute_tray_frame_vertical(
+                self.bar_rect.w,
+                self.bar_rect.h,
+                pos,
+                self.replicants.content_h,
+            )
+        } else {
+            let clock_w = clock_box_width(self.settings.show_date, self.settings.show_seconds);
+            compute_tray_frame_horizontal(
+                self.bar_rect.w,
+                self.bar_rect.h,
+                clock_w,
+                self.replicants.content_w,
+            )
+        };
+        let cfg = match frame {
+            Some(r) => (r, true, p.bar_bg, p.text, vertical),
+            None => {
+                let wrap_w = if vertical {
+                    (self.bar_rect.w - 21.0).max(64.0)
+                } else {
+                    1.0
+                };
+                (
+                    ScreenRect::new(0.0, 0.0, wrap_w, 1.0),
+                    false,
+                    p.bar_bg,
+                    p.text,
+                    vertical,
+                )
+            }
+        };
+        if self.last_tray_config != Some(cfg) {
+            self.last_tray_config = Some(cfg);
+            bridge::configure_replicant_tray(
+                cfg.0.x, cfg.0.y, cfg.0.w, cfg.0.h, cfg.1, cfg.2, cfg.3, cfg.4,
+            );
+        }
+    }
+
+    fn refresh_replicants(&mut self) -> bool {
+        let next = bridge::query_replicant_tray_metrics();
+        let changed = next != self.replicants;
+        self.replicants = next;
+        if self.settings.position.is_vertical() {
+            self.recompute_bar_frame();
+        }
+        self.sync_replicant_tray();
+        changed
+    }
+
     fn refresh_teams(&mut self) -> bool {
         let live = bridge::list_running_teams();
         let (slots, unpinned) = merge_pinned_and_running(&self.pinned_store, &live);
         let changed = slots != self.pinned_slots || unpinned != self.running_apps;
         self.pinned_slots = slots;
         self.running_apps = unpinned;
-        if self.settings.position.is_vertical() {
-            let next_rect = compute_bar_rect(
-                self.screen.bounds,
-                self.settings.position,
-                self.settings.expanded,
-                self.pinned_slots.len(),
-                self.running_apps.len(),
-            );
-            if (next_rect.h - self.bar_rect.h).abs() >= 1.0
-                || (next_rect.y - self.bar_rect.y).abs() >= 1.0
-            {
-                self.bar_rect = next_rect;
-                self.platform.set_window_frame(
-                    self.bar_handle,
-                    next_rect.x,
-                    next_rect.y,
-                    next_rect.w.round() as u32,
-                    next_rect.h.round() as u32,
-                );
-            }
+        if self.settings.position.is_vertical() && self.recompute_bar_frame() {
+            self.sync_replicant_tray();
         }
         changed
     }
 
-    fn refresh_tray(&mut self) -> bool {
-        let next = bridge::query_tray_status();
-        let changed = !self.tray.visually_equal(&next, self.settings.show_seconds);
-        self.tray = next;
-        changed
-    }
-
     fn refresh_clock_only(&mut self) -> bool {
+        let prev_dark = self.tray.is_dark;
         let mut next = self.tray;
         bridge::refresh_local_clock(&mut next);
         let changed = !self.tray.visually_equal(&next, self.settings.show_seconds);
         self.tray = next;
+        if prev_dark != self.tray.is_dark {
+            self.sync_replicant_tray();
+        }
         changed
     }
 
@@ -400,12 +468,13 @@ impl SharedState {
         self.hide_popover(cx);
 
         self.screen = bridge::query_screen();
-        let rect = compute_bar_rect(
+        let rect = compute_bar_rect_with_tray_height(
             self.screen.bounds,
             pos,
             expanded,
             self.pinned_slots.len(),
             self.running_apps.len(),
+            self.replicants.content_h,
         );
         self.bar_rect = rect;
         self.platform.set_window_frame(
@@ -415,6 +484,8 @@ impl SharedState {
             rect.w.round() as u32,
             rect.h.round() as u32,
         );
+        self.last_tray_config = None;
+        self.sync_replicant_tray();
         self.notify_both(cx);
     }
 
@@ -744,9 +815,18 @@ impl DeskbarView {
                         HoverTransition::NoChange => {}
                     }
 
-                    // 5. Event-driven OS watcher updates + zero-IPC clock check
+                    // 5. Event-driven OS watcher updates + native replicants + zero-IPC clock check
                     let ev = bridge::take_watcher_events();
                     let mut bar_dirty = false;
+                    if (ev & bridge::EV_TRAY_CLICK) != 0
+                        && (st.is_popover_open() || st.hover_ctrl.is_busy())
+                    {
+                        let _ = st.hover_ctrl.dismiss();
+                        st.hide_popover(cx);
+                    }
+                    if (ev & bridge::EV_REPLICANTS) != 0 && st.refresh_replicants() {
+                        bar_dirty = true;
+                    }
                     if (ev & bridge::EV_APPS) != 0
                         || now.duration_since(st.last_apps_refresh) >= Duration::from_secs(2)
                     {
@@ -755,15 +835,7 @@ impl DeskbarView {
                             bar_dirty = true;
                         }
                     }
-                    if (ev & (bridge::EV_TRAY | bridge::EV_NOTIF | bridge::EV_POWER)) != 0
-                        || now.duration_since(st.last_tray_poll) >= Duration::from_secs(20)
-                    {
-                        st.last_tray_poll = now;
-                        st.last_clock_refresh = now;
-                        if st.refresh_tray() {
-                            bar_dirty = true;
-                        }
-                    } else if now.duration_since(st.last_clock_refresh) >= Duration::from_secs(1) {
+                    if now.duration_since(st.last_clock_refresh) >= Duration::from_secs(1) {
                         st.last_clock_refresh = now;
                         if st.refresh_clock_only() {
                             bar_dirty = true;
@@ -799,6 +871,9 @@ impl DeskbarView {
         let pos = st.settings.position;
         let menu_open = matches!(st.popover, PopoverMode::RenkuMenu { .. });
         let tray = st.tray;
+        let bar_w = st.bar_rect.w;
+        let bar_h = st.bar_rect.h;
+        let replicant_metrics = st.replicants;
         let show_date = st.settings.show_date;
         let show_seconds = st.settings.show_seconds;
         let date_text = st
@@ -1302,172 +1377,39 @@ impl DeskbarView {
             }
         }
 
-        // RIGHT: Live System Tray (Wi-Fi, Bluetooth, Volume, Battery %, Control Center, Notification Bell + Badge, Clock/Date)
-        let wifi_bars = wifi_bars_from_percent(tray.wifi_connected, tray.wifi_signal);
-        let vol_level = tray.volume_icon_level();
-        let bat_fill = if tray.battery_percent <= 20 && !tray.battery_charging {
-            RUBY_BADGE_HEX
-        } else if tray.battery_charging {
-            BATTERY_GREEN_HEX
-        } else {
-            p.text
-        };
+        // RIGHT: Native Haiku BShelf Replicant Tray ("Status") spacer + Divider + Clock/Date
+        let clock_w = clock_box_width(show_date, show_seconds);
+        let tray_frame = compute_tray_frame_horizontal(
+            bar_w,
+            bar_h,
+            clock_w,
+            replicant_metrics.content_w,
+        );
 
         let mut right_tray = div()
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(5.0))
-            .flex_shrink_0()
-            .child(
-                div()
-                    .id("db-tray-cc-quick")
-                    .cursor_pointer()
-                    .h(px(30.0))
-                    .px(px(6.0))
-                    .rounded(px(6.0))
-                    .hover(|s| s.bg(rgba(p.btn_hover_rgba)))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .on_mouse_down(MouseButton::Left, {
-                        let sh = self.shared.clone();
-                        move |_, _, cx| {
-                            cx.stop_propagation();
-                            sh.borrow_mut()
-                                .launch_shell_overlay(ShellApp::ControlCenter, cx);
-                        }
-                    })
-                    .child(
-                        img(deskbar_icon_image(
-                            DeskbarIcon::Wifi {
-                                bars: wifi_bars,
-                                dim_rgb: p.dim_icon,
-                            },
-                            16,
-                            p.text,
-                        ))
-                        .w(px(16.0))
-                        .h(px(16.0)),
-                    )
-                    .child(
-                        img(deskbar_icon_image(
-                            DeskbarIcon::Bluetooth {
-                                enabled: tray.bluetooth_enabled,
-                                dim_rgb: p.dim_icon,
-                            },
-                            15,
-                            p.text,
-                        ))
-                        .w(px(15.0))
-                        .h(px(15.0)),
-                    )
-                    .child(
-                        img(deskbar_icon_image(
-                            DeskbarIcon::Volume { level: vol_level },
-                            16,
-                            p.text,
-                        ))
-                        .w(px(16.0))
-                        .h(px(16.0)),
-                    )
-                    .when(tray.battery_present, |d| {
-                        d.child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(4.0))
-                                .child(
-                                    img(deskbar_icon_image(
-                                        DeskbarIcon::Battery {
-                                            percent: tray.battery_percent,
-                                            charging: tray.battery_charging,
-                                            fill_rgb: bat_fill,
-                                        },
-                                        18,
-                                        p.text,
-                                    ))
-                                    .w(px(18.0))
-                                    .h(px(18.0)),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(11.5))
-                                        .text_color(rgb(p.text))
-                                        .whitespace_nowrap()
-                                        .child(SharedString::from(format!(
-                                            "{}%",
-                                            tray.battery_percent
-                                        ))),
-                                ),
-                        )
-                    })
-                    .child(
-                        img(deskbar_icon_image(DeskbarIcon::ControlCenter, 16, p.text))
-                            .w(px(16.0))
-                            .h(px(16.0)),
-                    ),
-            );
+            .gap(px(6.0))
+            .flex_shrink_0();
 
-        // Notification Center Bell + live ruby unread badge
-        let mut bell_btn = div()
-            .id("db-notif-btn")
-            .cursor_pointer()
-            .relative()
-            .w(px(30.0))
-            .h(px(30.0))
-            .rounded(px(6.0))
-            .hover(|s| s.bg(rgba(p.btn_hover_rgba)))
-            .flex()
-            .items_center()
-            .justify_center()
-            .on_mouse_down(MouseButton::Left, {
-                let sh = self.shared.clone();
-                move |_, _, cx| {
-                    cx.stop_propagation();
-                    sh.borrow_mut()
-                        .launch_shell_overlay(ShellApp::NotificationCenter, cx);
-                }
-            })
-            .child(
-                img(deskbar_icon_image(DeskbarIcon::NotificationBell, 16, p.text))
-                    .w(px(16.0))
-                    .h(px(16.0)),
-            );
-
-        if tray.unread_notifications > 0 {
-            let badge_txt = if tray.unread_notifications > 9 {
-                "9+".to_string()
-            } else {
-                tray.unread_notifications.to_string()
-            };
-            bell_btn = bell_btn.child(
-                div()
-                    .absolute()
-                    .right(px(0.0))
-                    .top(px(1.0))
-                    .min_w(px(14.0))
-                    .h(px(14.0))
-                    .px(px(3.0))
-                    .rounded(px(7.0))
-                    .bg(rgb(RUBY_BADGE_HEX))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(9.0))
-                    .line_height(px(10.0))
-                    .text_color(rgb(0xFFFFFF))
-                    .child(SharedString::from(badge_txt)),
-            );
+        if let Some(tf) = tray_frame {
+            right_tray = right_tray
+                .child(
+                    div()
+                        .id("db-replicant-slot-h")
+                        .w(px(tf.w))
+                        .h(px(HORIZONTAL_TRAY_HEIGHT))
+                        .flex_shrink_0(),
+                )
+                .child(div().w(px(1.0)).h(px(22.0)).bg(rgb(p.divider)));
         }
-        right_tray = right_tray.child(bell_btn);
 
-        // Clock & Date (balanced vertical line heights inside 44px bar)
+        // Clock & Date (explicit fixed width so native "Status" aligns flush to the divider)
         let mut clock_box = div()
             .id("db-clock-btn")
             .cursor_pointer()
+            .w(px(clock_w))
             .h(px(34.0))
             .px(px(6.0))
             .rounded(px(6.0))
@@ -1517,11 +1459,18 @@ impl DeskbarView {
         let is_top_anchor = pos.is_top();
         let menu_open = matches!(st.popover, PopoverMode::RenkuMenu { .. });
         let tray = st.tray;
+        let bar_w = st.bar_rect.w;
         let bar_h = st.bar_rect.h;
+        let replicant_metrics = st.replicants;
+        let show_seconds = st.settings.show_seconds;
         let date_text = st
             .catalog
             .format_short_date(tray.weekday_sun0, tray.day, tray.month);
-        let time_text = format!("{:02}:{:02}", tray.hour, tray.minute);
+        let time_text = if show_seconds {
+            format!("{:02}:{:02}:{:02}", tray.hour, tray.minute, tray.second)
+        } else {
+            format!("{:02}:{:02}", tray.hour, tray.minute)
+        };
 
         let pinned_items: Vec<(usize, PinnedSlot, Option<Arc<RenderImage>>)> = st
             .pinned_slots
@@ -1653,151 +1602,77 @@ impl DeskbarView {
                     ),
             );
 
-        // Compact Status Tray + Clock strip
-        let wifi_bars = wifi_bars_from_percent(tray.wifi_connected, tray.wifi_signal);
-        let bat_fill = if tray.battery_charging {
-            BATTERY_GREEN_HEX
-        } else {
-            p.text
-        };
-        let status_tray = div()
+        // Native Haiku BShelf Replicant Tray ("Status") slot + Clock/Date strip
+        let tray_frame_v =
+            compute_tray_frame_vertical(bar_w, bar_h, pos, replicant_metrics.content_h);
+        let status_tray_h = vertical_status_tray_height(
+            tray_frame_v.map_or(0.0, |tf| tf.h),
+        );
+        let mut status_tray = div()
             .w_full()
             .px(px(10.0))
-            .py(px(6.0))
+            .py(px(VERTICAL_STATUS_PADDING_Y))
             .border_t_1()
             .border_b_1()
             .border_color(rgb(p.divider))
             .flex()
             .flex_col()
-            .gap(px(5.0))
-            .child(
+            .gap(px(VERTICAL_STATUS_GAP_Y));
+
+        if let Some(tf) = tray_frame_v {
+            status_tray = status_tray.child(
                 div()
+                    .id("db-replicant-slot-v")
                     .w_full()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .id("db-v-cc-row")
-                            .cursor_pointer()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(7.0))
-                            .on_mouse_down(MouseButton::Left, {
-                                let sh = self.shared.clone();
-                                move |_, _, cx| {
-                                    cx.stop_propagation();
-                                    sh.borrow_mut()
-                                        .launch_shell_overlay(ShellApp::ControlCenter, cx);
-                                }
-                            })
-                            .child(
-                                img(deskbar_icon_image(
-                                    DeskbarIcon::Wifi {
-                                        bars: wifi_bars,
-                                        dim_rgb: p.dim_icon,
-                                    },
-                                    14,
-                                    p.text,
-                                ))
-                                .w(px(14.0))
-                                .h(px(14.0)),
-                            )
-                            .child(
-                                img(deskbar_icon_image(
-                                    DeskbarIcon::Bluetooth {
-                                        enabled: tray.bluetooth_enabled,
-                                        dim_rgb: p.dim_icon,
-                                    },
-                                    14,
-                                    p.text,
-                                ))
-                                .w(px(14.0))
-                                .h(px(14.0)),
-                            )
-                            .when(tray.battery_present, |d| {
-                                d.child(
-                                    img(deskbar_icon_image(
-                                        DeskbarIcon::Battery {
-                                            percent: tray.battery_percent,
-                                            charging: tray.battery_charging,
-                                            fill_rgb: bat_fill,
-                                        },
-                                        16,
-                                        p.text,
-                                    ))
-                                    .w(px(16.0))
-                                    .h(px(16.0)),
-                                )
-                            })
-                            .child(
-                                img(deskbar_icon_image(DeskbarIcon::ControlCenter, 14, p.text))
-                                    .w(px(14.0))
-                                    .h(px(14.0)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("db-v-notif-btn")
-                            .cursor_pointer()
-                            .relative()
-                            .w(px(22.0))
-                            .h(px(22.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .on_mouse_down(MouseButton::Left, {
-                                let sh = self.shared.clone();
-                                move |_, _, cx| {
-                                    cx.stop_propagation();
-                                    sh.borrow_mut()
-                                        .launch_shell_overlay(ShellApp::NotificationCenter, cx);
-                                }
-                            })
-                            .child(
-                                img(deskbar_icon_image(DeskbarIcon::NotificationBell, 14, p.text))
-                                    .w(px(14.0))
-                                    .h(px(14.0)),
-                            )
-                            .when(tray.unread_notifications > 0, |d| {
-                                d.child(
-                                    div()
-                                        .absolute()
-                                        .right(px(0.0))
-                                        .top(px(0.0))
-                                        .w(px(8.0))
-                                        .h(px(8.0))
-                                        .rounded(px(4.0))
-                                        .bg(rgb(RUBY_BADGE_HEX)),
-                                )
-                            }),
-                    ),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(rgb(p.text))
-                            .child(SharedString::from(time_text)),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .text_color(rgb(p.subtext))
-                            .child(SharedString::from(date_text)),
-                    ),
+                    .h(px(tf.h))
+                    .flex_shrink_0(),
             );
+        }
+
+        status_tray = status_tray.child(
+            div()
+                .id("db-v-clock-row")
+                .cursor_pointer()
+                .w_full()
+                .h(px(VERTICAL_CLOCK_ROW_HEIGHT))
+                .rounded(px(4.0))
+                .hover(|s| s.bg(rgba(p.btn_hover_rgba)))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .on_mouse_down(MouseButton::Left, {
+                    let sh = self.shared.clone();
+                    move |_, _, cx| {
+                        cx.stop_propagation();
+                        sh.borrow_mut()
+                            .launch_shell_overlay(ShellApp::NotificationCenter, cx);
+                    }
+                })
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(rgb(p.text))
+                        .whitespace_nowrap()
+                        .child(SharedString::from(time_text)),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(rgb(p.subtext))
+                        .whitespace_nowrap()
+                        .child(SharedString::from(date_text)),
+                ),
+        );
 
         // Pinned Apps 4-column grid inside the vertical rail
-        let pin_base_y = if is_top_anchor { 104.0 } else { (bar_h - 170.0).max(20.0) };
+        let pin_rows = total_pins.div_ceil(4).max(1) as f32;
+        let pin_grid_h = pin_rows * 38.0 + (pin_rows - 1.0) * 4.0 + 16.0;
+        let pin_base_y = if is_top_anchor {
+            VERTICAL_HEADER_HEIGHT + status_tray_h + 8.0
+        } else {
+            (bar_h - VERTICAL_HEADER_HEIGHT - status_tray_h - pin_grid_h + 8.0).max(8.0)
+        };
         let mut pin_grid = div()
             .w_full()
             .px(px(8.0))
@@ -2062,7 +1937,7 @@ impl DeskbarView {
                 d.border_b_1().border_color(rgb(p.bar_border))
             })
             .when(!pos.is_top(), |d| {
-                d.border_t_1().border_color(rgb(p.bar_border))
+                d.border_t_1().border_color(rgb(p.bar_border)).justify_end()
             })
             .flex()
             .flex_col()
@@ -3144,15 +3019,17 @@ fn main() {
         let pinned_store = PinnedStore::load_or_default(&pinned_path);
 
         let screen = bridge::query_screen();
-        let tray = bridge::query_tray_status();
+        let mut tray = TrayStatus::default();
+        bridge::refresh_local_clock(&mut tray);
         let live_teams = bridge::list_running_teams();
         let (pinned_slots, running_apps) = merge_pinned_and_running(&pinned_store, &live_teams);
-        let bar_rect = compute_bar_rect(
+        let bar_rect = compute_bar_rect_with_tray_height(
             screen.bounds,
             settings.position,
             settings.expanded,
             pinned_slots.len(),
             running_apps.len(),
+            0.0,
         );
         let catalog = match &locale_override {
             Some(l) => Catalog::for_locale(l),
@@ -3227,6 +3104,8 @@ fn main() {
                         popover_rect: None,
                         last_mouse_buttons: 0,
                         tray,
+                        replicants: ReplicantTrayMetrics::default(),
+                        last_tray_config: None,
                         force_dark,
                         catalog,
                         icon_cache: HashMap::new(),
@@ -3240,7 +3119,6 @@ fn main() {
                         pin_drag: None,
                         last_tick: Instant::now(),
                         last_clock_refresh: Instant::now(),
-                        last_tray_poll: Instant::now(),
                         last_apps_refresh: Instant::now(),
                     }));
                     *shared_slot_for_bar.borrow_mut() = Some(placeholder_shared.clone());
@@ -3254,6 +3132,32 @@ fn main() {
                 .as_ref()
                 .expect("Deskbar shared state initialized")
                 .clone();
+
+            {
+                let st = shared.borrow();
+                let p = st.palette();
+                let vertical = st.settings.position.is_vertical();
+                let init_w = if vertical {
+                    (st.bar_rect.w - 21.0).max(64.0)
+                } else {
+                    1.0
+                };
+                let init_h = if vertical {
+                    renku_deskbar::replicants::VERTICAL_ROW_HEIGHT
+                } else {
+                    HORIZONTAL_TRAY_HEIGHT
+                };
+                bridge::init_replicant_tray(
+                    0.0,
+                    0.0,
+                    init_w,
+                    init_h,
+                    p.bar_bg,
+                    p.text,
+                    vertical,
+                    !preview_mode,
+                );
+            }
 
             cx.update(|cx| {
                 if let Ok(ent) = bar_handle.entity(cx) {
