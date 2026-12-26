@@ -1,0 +1,27 @@
+name			renku_deskbar
+version			@VERSION@-1
+architecture	x86_64
+summary			"Modern Rust + GPUI Deskbar for RenkuOS with Pinned Apps and live window previews"
+description		"RenkuDeskbar is a modern Rust + GPUI Deskbar for RenkuOS featuring translucent Concept B styling across all 6 native screen positions (Bottom, Top, Top-Right, Top-Left, Bottom-Right, Bottom-Left), pinned quick-launch apps with drag-to-reorder and Tracker drop-to-pin, Concept C roll-over live window preview popovers, native RenkuOS App Menu, live event-driven system tray (Wi-Fi, Bluetooth, Audio, Battery, Control Center, Notification Center, Clock), and BDeskbar IPC compatibility."
+packager		"RenkuOS Contributors <contributors@renkuos.org>"
+vendor			"RenkuOS"
+licenses {
+	"MIT"
+}
+copyrights {
+	"2026 RenkuOS Contributors"
+}
+provides {
+	renku_deskbar = @VERSION@
+	app:renkudeskbar = @VERSION@
+	cmd:renku_deskbar = @VERSION@
+}
+requires {
+	haiku
+}
+urls {
+	"https://github.com/ltouati/RenkuDeskbar"
+}
+source-urls {
+	"https://github.com/ltouati/RenkuDeskbar"
+}

@@ -1,0 +1,418 @@
+// Copyright 2026, RenkuOS Contributors.
+// SPDX-License-Identifier: MIT
+
+//! Pinned applications persistence, drag-to-reorder, Tracker drop-to-pin, and
+//! reconciliation against live `BRoster` running teams.
+
+#![forbid(unsafe_code)]
+
+use crate::position::atomic_write_private;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// System/shell signatures excluded from the user-facing running apps list
+/// (matches Deskbar's own team filtering plus RenkuOS shell overlays).
+const HIDDEN_SIGNATURES: &[&str] = &[
+    "application/x-vnd.be-tskb",
+    "application/x-vnd.renkuos-deskbar",
+    "application/x-vnd.renkuos-missioncontrol",
+    "application/x-vnd.renkuos-spotlight",
+    "application/x-vnd.renkuos-controlcenter",
+    "application/x-vnd.renkuos-notificationcenter",
+    "application/x-vnd.be-registrar",
+    "application/x-vnd.haiku-registrar",
+    "application/x-vnd.haiku-input_server",
+    "application/x-vnd.haiku-app_server",
+    "application/x-vnd.haiku-notification_server",
+    "application/x-vnd.haiku-net_server",
+    "application/x-vnd.haiku-media_server",
+    "application/x-vnd.haiku-media_addon_server",
+    "application/x-vnd.haiku-package_daemon",
+    "application/x-vnd.haiku-launch_daemon",
+    "application/x-vnd.haiku-mount_server",
+    "application/x-vnd.haiku-debug_server",
+    "application/x-vnd.haiku-syslog_daemon",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinnedApp {
+    pub signature: String,
+    pub path: String,
+    pub display_name: String,
+}
+
+impl PinnedApp {
+    pub fn matches_team(&self, signature: &str, path: &str) -> bool {
+        if !self.signature.is_empty()
+            && !signature.is_empty()
+            && self.signature.eq_ignore_ascii_case(signature)
+        {
+            return true;
+        }
+        !self.path.is_empty() && !path.is_empty() && self.path == path
+    }
+}
+
+/// Snapshot of a running user GUI application reported by the native bridge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunningTeam {
+    pub team_id: i32,
+    pub signature: String,
+    pub path: String,
+    pub name: String,
+    pub window_count: usize,
+    pub is_active: bool,
+    pub active_window_title: String,
+}
+
+/// A pinned icon slot merged with live running state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedSlot {
+    pub app: PinnedApp,
+    pub running: bool,
+    pub active: bool,
+    pub team_ids: Vec<i32>,
+    pub window_count: usize,
+    pub active_window_title: String,
+}
+
+/// An unpinned running application shown after the pinned-apps divider.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunningAppEntry {
+    pub signature: String,
+    pub path: String,
+    pub name: String,
+    pub team_ids: Vec<i32>,
+    pub window_count: usize,
+    pub active: bool,
+    pub active_window_title: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PinnedFile {
+    version: u32,
+    apps: Vec<PinnedApp>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PinnedStore {
+    apps: Vec<PinnedApp>,
+}
+
+impl PinnedStore {
+    pub fn default_path() -> PathBuf {
+        if let Ok(home) = std::env::var("HOME") {
+            PathBuf::from(home).join("config/settings/RenkuDeskbar/pinned.json")
+        } else {
+            PathBuf::from("/boot/home/config/settings/RenkuDeskbar/pinned.json")
+        }
+    }
+
+    pub fn from_apps(apps: Vec<PinnedApp>) -> Self {
+        let mut store = Self { apps: Vec::new() };
+        for app in apps {
+            store.pin(app);
+        }
+        store
+    }
+
+    /// Default curated RenkuOS pinned apps (filtered to installed binaries when
+    /// running on RenkuOS, falling back to the full starter set in tests/mock).
+    pub fn default_renku_pins() -> Self {
+        let candidates = [
+            PinnedApp {
+                signature: "application/x-vnd.Be-TRAK".into(),
+                path: "/boot/system/Tracker".into(),
+                display_name: "Tracker".into(),
+            },
+            PinnedApp {
+                signature: "application/x-vnd.Haiku-Terminal".into(),
+                path: "/boot/system/apps/Terminal".into(),
+                display_name: "Terminal".into(),
+            },
+            PinnedApp {
+                signature: "application/x-vnd.Haiku-StyledEdit".into(),
+                path: "/boot/system/apps/StyledEdit".into(),
+                display_name: "StyledEdit".into(),
+            },
+            PinnedApp {
+                signature: "application/x-vnd.Haiku-WebPositive".into(),
+                path: "/boot/system/apps/WebPositive".into(),
+                display_name: "WebPositive".into(),
+            },
+            PinnedApp {
+                signature: "application/x-vnd.Haiku-MediaPlayer".into(),
+                path: "/boot/system/apps/MediaPlayer".into(),
+                display_name: "MediaPlayer".into(),
+            },
+            PinnedApp {
+                signature: "application/x-vnd.Haiku-Appearance".into(),
+                path: "/boot/system/preferences/Appearance".into(),
+                display_name: "Appearance".into(),
+            },
+        ];
+
+        let existing: Vec<PinnedApp> = candidates
+            .iter()
+            .filter(|a| Path::new(&a.path).exists())
+            .cloned()
+            .collect();
+        if existing.is_empty() {
+            Self::from_apps(candidates.into_iter().collect())
+        } else {
+            Self::from_apps(existing)
+        }
+    }
+
+    pub fn load_or_default(path: &Path) -> Self {
+        if let Ok(raw) = fs::read_to_string(path)
+            && let Ok(parsed) = serde_json::from_str::<PinnedFile>(&raw)
+        {
+            return Self::from_apps(parsed.apps);
+        }
+        Self::default_renku_pins()
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        let payload = PinnedFile {
+            version: 1,
+            apps: self.apps.clone(),
+        };
+        let json = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+        atomic_write_private(path, json.as_bytes())
+    }
+
+    pub fn apps(&self) -> &[PinnedApp] {
+        &self.apps
+    }
+
+    pub fn is_pinned(&self, signature: &str, path: &str) -> bool {
+        self.apps.iter().any(|a| a.matches_team(signature, path))
+    }
+
+    /// Appends `app` if not already pinned. Returns `true` when newly added.
+    pub fn pin(&mut self, app: PinnedApp) -> bool {
+        if app.path.trim().is_empty() && app.signature.trim().is_empty() {
+            return false;
+        }
+        if self.is_pinned(&app.signature, &app.path) {
+            return false;
+        }
+        self.apps.push(app);
+        true
+    }
+
+    /// Removes the matching pinned app. Returns `true` if an entry was removed.
+    pub fn unpin(&mut self, signature: &str, path: &str) -> bool {
+        let before = self.apps.len();
+        self.apps.retain(|a| !a.matches_team(signature, path));
+        self.apps.len() != before
+    }
+
+    /// Reorders a pinned app from `from_idx` to `to_idx` (used by drag-to-reorder).
+    pub fn move_index(&mut self, from_idx: usize, to_idx: usize) -> bool {
+        if from_idx >= self.apps.len() || to_idx >= self.apps.len() || from_idx == to_idx {
+            return false;
+        }
+        let item = self.apps.remove(from_idx);
+        self.apps.insert(to_idx, item);
+        true
+    }
+
+    /// Moves a pinned app earlier (`delta < 0`) or later (`delta > 0`).
+    pub fn shift_app(&mut self, signature: &str, path: &str, delta: isize) -> bool {
+        let Some(idx) = self.apps.iter().position(|a| a.matches_team(signature, path)) else {
+            return false;
+        };
+        let target = (idx as isize + delta).clamp(0, self.apps.len().saturating_sub(1) as isize) as usize;
+        self.move_index(idx, target)
+    }
+}
+
+pub fn is_hidden_shell_signature(signature: &str) -> bool {
+    let lower = signature.trim().to_ascii_lowercase();
+    HIDDEN_SIGNATURES.iter().any(|&h| h == lower)
+}
+
+/// Reconciles ordered pinned apps against live `BRoster` teams, grouping multi-team
+/// instances sharing a signature into one crisp slot and separating unpinned running
+/// GUI applications cleanly.
+pub fn merge_pinned_and_running(
+    store: &PinnedStore,
+    running: &[RunningTeam],
+) -> (Vec<PinnedSlot>, Vec<RunningAppEntry>) {
+    let mut matched_teams: HashSet<i32> = HashSet::new();
+    let mut pinned_slots = Vec::with_capacity(store.apps().len());
+
+    for pin in store.apps() {
+        let mut team_ids = Vec::new();
+        let mut window_count = 0usize;
+        let mut active = false;
+        let mut active_title = String::new();
+
+        for t in running {
+            if is_hidden_shell_signature(&t.signature) {
+                continue;
+            }
+            if pin.matches_team(&t.signature, &t.path) {
+                matched_teams.insert(t.team_id);
+                team_ids.push(t.team_id);
+                window_count += t.window_count;
+                if t.is_active {
+                    active = true;
+                    if !t.active_window_title.is_empty() {
+                        active_title = t.active_window_title.clone();
+                    }
+                } else if active_title.is_empty() && !t.active_window_title.is_empty() {
+                    active_title = t.active_window_title.clone();
+                }
+            }
+        }
+
+        pinned_slots.push(PinnedSlot {
+            app: pin.clone(),
+            running: !team_ids.is_empty(),
+            active,
+            team_ids,
+            window_count,
+            active_window_title: active_title,
+        });
+    }
+
+    let mut unpinned: Vec<RunningAppEntry> = Vec::new();
+    for t in running {
+        if matched_teams.contains(&t.team_id) || is_hidden_shell_signature(&t.signature) {
+            continue;
+        }
+        // Only show unpinned teams that have at least one visible window or are
+        // standard user GUI apps (filtering out headless background services).
+        if t.window_count == 0 && !t.path.contains("/apps/") && !t.path.contains("/preferences/") {
+            continue;
+        }
+        if let Some(existing) = unpinned.iter_mut().find(|u| {
+            (!u.signature.is_empty() && u.signature.eq_ignore_ascii_case(&t.signature))
+                || (!u.path.is_empty() && u.path == t.path)
+        }) {
+            existing.team_ids.push(t.team_id);
+            existing.window_count += t.window_count;
+            if t.is_active {
+                existing.active = true;
+                if !t.active_window_title.is_empty() {
+                    existing.active_window_title = t.active_window_title.clone();
+                }
+            }
+        } else {
+            unpinned.push(RunningAppEntry {
+                signature: t.signature.clone(),
+                path: t.path.clone(),
+                name: t.name.clone(),
+                team_ids: vec![t.team_id],
+                window_count: t.window_count,
+                active: t.is_active,
+                active_window_title: t.active_window_title.clone(),
+            });
+        }
+    }
+
+    (pinned_slots, unpinned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_app(sig: &str, name: &str) -> PinnedApp {
+        PinnedApp {
+            signature: sig.into(),
+            path: format!("/boot/system/apps/{name}"),
+            display_name: name.into(),
+        }
+    }
+
+    #[test]
+    fn pin_unpin_dedup_and_drag_reorder_preserve_order() {
+        let mut store = PinnedStore::from_apps(vec![
+            sample_app("application/x-vnd.Be-TRAK", "Tracker"),
+            sample_app("application/x-vnd.Haiku-Terminal", "Terminal"),
+            sample_app("application/x-vnd.Haiku-StyledEdit", "StyledEdit"),
+        ]);
+        // Duplicate pin (case-insensitive signature) is ignored
+        assert!(!store.pin(sample_app("APPLICATION/X-VND.HAIKU-TERMINAL", "Terminal")));
+        assert_eq!(store.apps().len(), 3);
+
+        // Drag StyledEdit (2) to slot 0
+        assert!(store.move_index(2, 0));
+        let names: Vec<&str> = store.apps().iter().map(|a| a.display_name.as_str()).collect();
+        assert_eq!(names, vec!["StyledEdit", "Tracker", "Terminal"]);
+
+        // Shift Tracker right by +1
+        assert!(store.shift_app("application/x-vnd.Be-TRAK", "", 1));
+        let names: Vec<&str> = store.apps().iter().map(|a| a.display_name.as_str()).collect();
+        assert_eq!(names, vec!["StyledEdit", "Terminal", "Tracker"]);
+
+        // Unpin Terminal
+        assert!(store.unpin("application/x-vnd.Haiku-Terminal", ""));
+        assert!(!store.is_pinned("application/x-vnd.Haiku-Terminal", ""));
+        assert_eq!(store.apps().len(), 2);
+    }
+
+    #[test]
+    fn merges_pinned_slots_with_running_teams_and_hides_shell_daemons() {
+        let store = PinnedStore::from_apps(vec![
+            sample_app("application/x-vnd.Haiku-Terminal", "Terminal"),
+            sample_app("application/x-vnd.Haiku-WebPositive", "WebPositive"),
+        ]);
+        let teams = vec![
+            RunningTeam {
+                team_id: 10,
+                signature: "application/x-vnd.Be-TSKB".into(),
+                path: "/boot/system/Deskbar".into(),
+                name: "Deskbar".into(),
+                window_count: 1,
+                is_active: false,
+                active_window_title: "Deskbar".into(),
+            },
+            RunningTeam {
+                team_id: 20,
+                signature: "application/x-vnd.Haiku-Terminal".into(),
+                path: "/boot/system/apps/Terminal".into(),
+                name: "Terminal".into(),
+                window_count: 2,
+                is_active: true,
+                active_window_title: "Terminal: ~/projects".into(),
+            },
+            RunningTeam {
+                team_id: 30,
+                signature: "application/x-vnd.Haiku-DeskCalc".into(),
+                path: "/boot/system/apps/DeskCalc".into(),
+                name: "DeskCalc".into(),
+                window_count: 1,
+                is_active: false,
+                active_window_title: "DeskCalc".into(),
+            },
+        ];
+
+        let (pinned, unpinned) = merge_pinned_and_running(&store, &teams);
+        assert_eq!(pinned.len(), 2);
+        assert!(pinned[0].running && pinned[0].active && pinned[0].window_count == 2);
+        assert!(!pinned[1].running && !pinned[1].active);
+        assert_eq!(unpinned.len(), 1);
+        assert_eq!(unpinned[0].name, "DeskCalc");
+    }
+
+    #[test]
+    fn pinned_store_persists_atomically_and_reloads() {
+        let dir = std::env::temp_dir().join(format!("renku_deskbar_pin_{}", std::process::id()));
+        let path = dir.join("pinned.json");
+        let store = PinnedStore::from_apps(vec![
+            sample_app("application/x-vnd.Be-TRAK", "Tracker"),
+            sample_app("application/x-vnd.Haiku-Terminal", "Terminal"),
+        ]);
+        store.save(&path).expect("save succeeds");
+        let reloaded = PinnedStore::load_or_default(&path);
+        assert_eq!(reloaded.apps(), store.apps());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

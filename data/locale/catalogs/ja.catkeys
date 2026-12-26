@@ -1,0 +1,47 @@
+1	Japanese	x-vnd.RenkuOS-Deskbar	0
+Applications	RenkuDeskbar		アプリケーション
+Preferences	RenkuDeskbar		設定
+Position	RenkuDeskbar		位置
+Bottom	RenkuDeskbar		下
+Top	RenkuDeskbar		上
+Top Right	RenkuDeskbar		右上
+Top Left	RenkuDeskbar		左上
+Bottom Right	RenkuDeskbar		右下
+Bottom Left	RenkuDeskbar		左下
+Always on top	RenkuDeskbar		常に手前に表示
+Window previews	RenkuDeskbar		ウィンドウプレビュー
+Mission Control	RenkuDeskbar		ミッションコントロール
+Spotlight	RenkuDeskbar		スポットライト
+Control Center	RenkuDeskbar		コントロールセンター
+Notification Center	RenkuDeskbar		通知センター
+New Window	RenkuDeskbar		新規ウィンドウ
+Pin to Deskbar	RenkuDeskbar		バーに固定
+Unpin	RenkuDeskbar		固定解除
+Pin	RenkuDeskbar		固定
+Move Earlier	RenkuDeskbar		前に移動
+Move Later	RenkuDeskbar		後ろに移動
+Open	RenkuDeskbar		開く
+Quit	RenkuDeskbar		終了
+Restart	RenkuDeskbar		再起動
+Shut Down	RenkuDeskbar		システム終了
+No open windows	RenkuDeskbar		開いているウィンドウはありません
+Search apps…	RenkuDeskbar		アプリを検索…
+Sun	RenkuDeskbar		日
+Mon	RenkuDeskbar		月
+Tue	RenkuDeskbar		火
+Wed	RenkuDeskbar		水
+Thu	RenkuDeskbar		木
+Fri	RenkuDeskbar		金
+Sat	RenkuDeskbar		土
+Jan	RenkuDeskbar		1月
+Feb	RenkuDeskbar		2月
+Mar	RenkuDeskbar		3月
+Apr	RenkuDeskbar		4月
+May	RenkuDeskbar		5月
+Jun	RenkuDeskbar		6月
+Jul	RenkuDeskbar		7月
+Aug	RenkuDeskbar		8月
+Sep	RenkuDeskbar		9月
+Oct	RenkuDeskbar		10月
+Nov	RenkuDeskbar		11月
+Dec	RenkuDeskbar		12月

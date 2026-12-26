@@ -1,0 +1,604 @@
+// Copyright 2026, RenkuOS Contributors.
+// SPDX-License-Identifier: MIT
+
+//! Safe Rust FFI wrappers around `cpp/deskbar_bridge.cpp` with clean host
+//! mock fallbacks so all unit tests and Clippy checks pass on Linux.
+
+use crate::pinned::RunningTeam;
+use crate::position::{DeskbarPosition, ScreenRect};
+
+pub const EV_APPS: u32 = 1 << 0;
+pub const EV_TRAY: u32 = 1 << 1;
+pub const EV_NOTIF: u32 = 1 << 2;
+pub const EV_POWER: u32 = 1 << 3;
+pub const EV_IPC: u32 = 1 << 4;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScreenInfo {
+    pub bounds: ScreenRect,
+    pub desktop_bg_rgb: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TeamWindowInfo {
+    pub token: i32,
+    pub team: i32,
+    pub workspaces: u32,
+    pub is_active: bool,
+    pub is_minimized: bool,
+    pub frame_w: f32,
+    pub frame_h: f32,
+    pub title: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct CapturedWindowPreview {
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TrayStatus {
+    pub wifi_connected: bool,
+    pub wifi_signal: u8,
+    pub bluetooth_enabled: bool,
+    pub audio_available: bool,
+    pub audio_muted: bool,
+    pub audio_volume: f32,
+    pub battery_present: bool,
+    pub battery_percent: u8,
+    pub battery_charging: bool,
+    pub unread_notifications: u32,
+    pub hour: u8,
+    pub minute: u8,
+    pub second: u8,
+    pub weekday_sun0: u8,
+    pub day: u8,
+    pub month: u8,
+    pub is_dark: bool,
+}
+
+impl Default for TrayStatus {
+    fn default() -> Self {
+        Self {
+            wifi_connected: true,
+            wifi_signal: 78,
+            bluetooth_enabled: true,
+            audio_available: true,
+            audio_muted: false,
+            audio_volume: 0.72,
+            battery_present: true,
+            battery_percent: 88,
+            battery_charging: false,
+            unread_notifications: 0,
+            hour: 16,
+            minute: 8,
+            second: 0,
+            weekday_sun0: 6,
+            day: 26,
+            month: 12,
+            is_dark: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeskbarIpcCommand {
+    SetLocation { position: DeskbarPosition, expanded: bool },
+    Expand(bool),
+    AlwaysOnTop(bool),
+    AutoRaise(bool),
+    AutoHide(bool),
+}
+
+#[cfg(target_os = "haiku")]
+mod sys {
+    use std::ffi::c_char;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct DbTeamRaw {
+        pub team_id: i32,
+        pub window_count: u32,
+        pub is_active: u8,
+        pub signature: [c_char; 160],
+        pub path: [c_char; 512],
+        pub name: [c_char; 128],
+        pub active_window_title: [c_char; 256],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct DbWindowRaw {
+        pub token: i32,
+        pub team: i32,
+        pub workspaces: u32,
+        pub is_active: u8,
+        pub is_minimized: u8,
+        pub frame_w: f32,
+        pub frame_h: f32,
+        pub title: [c_char; 256],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct DbTrayStatusRaw {
+        pub wifi_connected: u8,
+        pub wifi_signal: u8,
+        pub bluetooth_enabled: u8,
+        pub audio_available: u8,
+        pub audio_muted: u8,
+        pub audio_volume: f32,
+        pub battery_present: u8,
+        pub battery_percent: u8,
+        pub battery_charging: u8,
+        pub unread_notifications: u32,
+        pub hour: u8,
+        pub minute: u8,
+        pub second: u8,
+        pub weekday_sun0: u8,
+        pub day: u8,
+        pub month: u8,
+        pub is_dark: u8,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct DbIpcCommandRaw {
+        pub kind: i32,
+        pub value: i32,
+        pub flag: u8,
+    }
+
+    unsafe extern "C" {
+        pub fn renku_db_query_screen(
+            out_w: *mut f32,
+            out_h: *mut f32,
+            out_r: *mut u8,
+            out_g: *mut u8,
+            out_b: *mut u8,
+        ) -> i32;
+        pub fn renku_db_legacy_deskbar_running() -> i32;
+        pub fn renku_db_keep_previews(keep: u8) -> i32;
+        pub fn renku_db_list_teams(out: *mut DbTeamRaw, max_count: i32) -> i32;
+        pub fn renku_db_list_team_windows(
+            team_ids: *const i32,
+            team_count: i32,
+            out: *mut DbWindowRaw,
+            max_count: i32,
+        ) -> i32;
+        pub fn renku_db_capture_window_preview(
+            token: i32,
+            max_w: i32,
+            max_h: i32,
+            out_bgra: *mut u8,
+            out_cap: i32,
+            out_w: *mut i32,
+            out_h: *mut i32,
+        ) -> i32;
+        pub fn renku_db_focus_window(token: i32, workspaces: u32) -> i32;
+        pub fn renku_db_close_window(token: i32) -> i32;
+        pub fn renku_db_quit_team(team_id: i32) -> i32;
+        pub fn renku_db_launch_path(path: *const c_char) -> i32;
+        pub fn renku_db_launch_signature(sig: *const c_char) -> i32;
+        pub fn renku_db_inspect_app_path(
+            path: *const c_char,
+            out_sig: *mut c_char,
+            sig_cap: u32,
+            out_name: *mut c_char,
+            name_cap: u32,
+        ) -> i32;
+        pub fn renku_db_load_icon_bgra(
+            path: *const c_char,
+            sig: *const c_char,
+            dim: u32,
+            out_bgra: *mut u8,
+        ) -> i32;
+        pub fn renku_db_query_tray_status(out: *mut DbTrayStatusRaw) -> i32;
+        pub fn renku_db_watcher_start() -> i32;
+        pub fn renku_db_watcher_take_events() -> u32;
+        pub fn renku_db_watcher_stop() -> i32;
+        pub fn renku_db_ipc_install(initial_loc: i32, expanded: u8, always_on_top: u8) -> i32;
+        pub fn renku_db_ipc_update_state(loc: i32, expanded: u8, always_on_top: u8);
+        pub fn renku_db_ipc_poll_command(out: *mut DbIpcCommandRaw) -> i32;
+        pub fn renku_db_system_power(reboot: i32) -> i32;
+    }
+
+    pub fn c_buf_to_string(buf: &[c_char]) -> String {
+        let bytes: Vec<u8> = buf
+            .iter()
+            .take_while(|&&c| c != 0)
+            .map(|&c| c as u8)
+            .collect();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
+pub fn query_screen() -> ScreenInfo {
+    #[cfg(target_os = "haiku")]
+    {
+        let (mut w, mut h) = (1280.0f32, 800.0f32);
+        let (mut r, mut g, mut b) = (0x33u8, 0x66u8, 0x98u8);
+        unsafe {
+            sys::renku_db_query_screen(&mut w, &mut h, &mut r, &mut g, &mut b);
+        }
+        ScreenInfo {
+            bounds: ScreenRect::new(0.0, 0.0, w.max(640.0), h.max(400.0)),
+            desktop_bg_rgb: ((r as u32) << 16) | ((g as u32) << 8) | (b as u32),
+        }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        ScreenInfo {
+            bounds: ScreenRect::new(0.0, 0.0, 1920.0, 1080.0),
+            desktop_bg_rgb: 0x336698,
+        }
+    }
+}
+
+pub fn is_legacy_deskbar_running() -> bool {
+    #[cfg(target_os = "haiku")]
+    unsafe {
+        sys::renku_db_legacy_deskbar_running() != 0
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        false
+    }
+}
+
+pub fn keep_window_previews(keep: bool) {
+    #[cfg(target_os = "haiku")]
+    unsafe {
+        let _ = sys::renku_db_keep_previews(u8::from(keep));
+    }
+    #[cfg(not(target_os = "haiku"))]
+    let _ = keep;
+}
+
+pub fn list_running_teams() -> Vec<RunningTeam> {
+    #[cfg(target_os = "haiku")]
+    {
+        let mut raw = vec![unsafe { std::mem::zeroed::<sys::DbTeamRaw>() }; 128];
+        let n = unsafe { sys::renku_db_list_teams(raw.as_mut_ptr(), raw.len() as i32) };
+        if n <= 0 {
+            return Vec::new();
+        }
+        raw.truncate(n as usize);
+        raw.into_iter()
+            .map(|r| RunningTeam {
+                team_id: r.team_id,
+                signature: sys::c_buf_to_string(&r.signature),
+                path: sys::c_buf_to_string(&r.path),
+                name: sys::c_buf_to_string(&r.name),
+                window_count: r.window_count as usize,
+                is_active: r.is_active != 0,
+                active_window_title: sys::c_buf_to_string(&r.active_window_title),
+            })
+            .collect()
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        Vec::new()
+    }
+}
+
+pub fn list_team_windows(team_ids: &[i32]) -> Vec<TeamWindowInfo> {
+    if team_ids.is_empty() {
+        return Vec::new();
+    }
+    #[cfg(target_os = "haiku")]
+    {
+        let mut raw = vec![unsafe { std::mem::zeroed::<sys::DbWindowRaw>() }; 32];
+        let n = unsafe {
+            sys::renku_db_list_team_windows(
+                team_ids.as_ptr(),
+                team_ids.len() as i32,
+                raw.as_mut_ptr(),
+                raw.len() as i32,
+            )
+        };
+        if n <= 0 {
+            return Vec::new();
+        }
+        raw.truncate(n as usize);
+        raw.into_iter()
+            .map(|r| TeamWindowInfo {
+                token: r.token,
+                team: r.team,
+                workspaces: r.workspaces,
+                is_active: r.is_active != 0,
+                is_minimized: r.is_minimized != 0,
+                frame_w: r.frame_w,
+                frame_h: r.frame_h,
+                title: sys::c_buf_to_string(&r.title),
+            })
+            .collect()
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        Vec::new()
+    }
+}
+
+pub fn capture_window_preview(token: i32, max_w: u32, max_h: u32) -> Option<CapturedWindowPreview> {
+    #[cfg(target_os = "haiku")]
+    {
+        let mw = max_w.clamp(32, 640);
+        let mh = max_h.clamp(32, 420);
+        let cap = (mw as usize).checked_mul(mh as usize)?.checked_mul(4)?;
+        let mut bgra = vec![0u8; cap];
+        let (mut out_w, mut out_h) = (0i32, 0i32);
+        let rc = unsafe {
+            sys::renku_db_capture_window_preview(
+                token,
+                mw as i32,
+                mh as i32,
+                bgra.as_mut_ptr(),
+                cap as i32,
+                &mut out_w,
+                &mut out_h,
+            )
+        };
+        if rc != 0 || out_w <= 0 || out_h <= 0 {
+            return None;
+        }
+        let used = (out_w as usize) * (out_h as usize) * 4;
+        bgra.truncate(used);
+        Some(CapturedWindowPreview {
+            width: out_w as u32,
+            height: out_h as u32,
+            bgra,
+        })
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = (token, max_w, max_h);
+        None
+    }
+}
+
+pub fn focus_window(token: i32, workspaces: u32) {
+    #[cfg(target_os = "haiku")]
+    unsafe {
+        let _ = sys::renku_db_focus_window(token, workspaces);
+    }
+    #[cfg(not(target_os = "haiku"))]
+    let _ = (token, workspaces);
+}
+
+pub fn close_window(token: i32) {
+    #[cfg(target_os = "haiku")]
+    unsafe {
+        let _ = sys::renku_db_close_window(token);
+    }
+    #[cfg(not(target_os = "haiku"))]
+    let _ = token;
+}
+
+pub fn quit_team(team_id: i32) {
+    #[cfg(target_os = "haiku")]
+    unsafe {
+        let _ = sys::renku_db_quit_team(team_id);
+    }
+    #[cfg(not(target_os = "haiku"))]
+    let _ = team_id;
+}
+
+pub fn launch_path(path: &str) -> bool {
+    #[cfg(target_os = "haiku")]
+    {
+        let Ok(c) = std::ffi::CString::new(path) else {
+            return false;
+        };
+        unsafe { sys::renku_db_launch_path(c.as_ptr()) == 0 }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+pub fn launch_signature(sig: &str) -> bool {
+    #[cfg(target_os = "haiku")]
+    {
+        let Ok(c) = std::ffi::CString::new(sig) else {
+            return false;
+        };
+        unsafe { sys::renku_db_launch_signature(c.as_ptr()) == 0 }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = sig;
+        false
+    }
+}
+
+/// Launches a RenkuOS companion shell app by probing `/boot/system/apps/<Name>`
+/// and `/boot/home/config/apps/<Name>` before falling back to signature launch.
+pub fn launch_shell_app(app_binary_name: &str, signature: &str) -> bool {
+    let sys_path = format!("/boot/system/apps/{app_binary_name}");
+    if launch_path(&sys_path) {
+        return true;
+    }
+    let home_path = format!("/boot/home/config/apps/{app_binary_name}");
+    if launch_path(&home_path) {
+        return true;
+    }
+    launch_signature(signature)
+}
+
+pub fn inspect_app_path(path: &str) -> Option<(String, String)> {
+    #[cfg(target_os = "haiku")]
+    {
+        let c = std::ffi::CString::new(path).ok()?;
+        let mut sig = [0 as std::ffi::c_char; 160];
+        let mut name = [0 as std::ffi::c_char; 128];
+        let rc = unsafe {
+            sys::renku_db_inspect_app_path(
+                c.as_ptr(),
+                sig.as_mut_ptr(),
+                sig.len() as u32,
+                name.as_mut_ptr(),
+                name.len() as u32,
+            )
+        };
+        if rc != 0 {
+            return None;
+        }
+        Some((sys::c_buf_to_string(&sig), sys::c_buf_to_string(&name)))
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let name = std::path::Path::new(path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("App")
+            .to_string();
+        Some((String::new(), name))
+    }
+}
+
+pub fn load_app_icon_bgra(path: &str, signature: &str, dim: u32) -> Option<Vec<u8>> {
+    let d = dim.clamp(16, 128);
+    #[cfg(target_os = "haiku")]
+    {
+        let cp = std::ffi::CString::new(path).ok()?;
+        let cs = std::ffi::CString::new(signature).ok()?;
+        let mut out = vec![0u8; (d as usize) * (d as usize) * 4];
+        let rc = unsafe {
+            sys::renku_db_load_icon_bgra(cp.as_ptr(), cs.as_ptr(), d, out.as_mut_ptr())
+        };
+        if rc == 0 {
+            return Some(out);
+        }
+        None
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = (path, signature, d);
+        None
+    }
+}
+
+pub fn query_tray_status() -> TrayStatus {
+    #[cfg(target_os = "haiku")]
+    {
+        let mut raw = sys::DbTrayStatusRaw::default();
+        unsafe {
+            let _ = sys::renku_db_query_tray_status(&mut raw);
+        }
+        TrayStatus {
+            wifi_connected: raw.wifi_connected != 0,
+            wifi_signal: raw.wifi_signal,
+            bluetooth_enabled: raw.bluetooth_enabled != 0,
+            audio_available: raw.audio_available != 0,
+            audio_muted: raw.audio_muted != 0,
+            audio_volume: raw.audio_volume,
+            battery_present: raw.battery_present != 0,
+            battery_percent: raw.battery_percent,
+            battery_charging: raw.battery_charging != 0,
+            unread_notifications: raw.unread_notifications,
+            hour: raw.hour,
+            minute: raw.minute,
+            second: raw.second,
+            weekday_sun0: raw.weekday_sun0,
+            day: raw.day,
+            month: raw.month,
+            is_dark: raw.is_dark != 0,
+        }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        TrayStatus::default()
+    }
+}
+
+pub fn start_watcher() {
+    #[cfg(target_os = "haiku")]
+    unsafe {
+        let _ = sys::renku_db_watcher_start();
+    }
+}
+
+pub fn take_watcher_events() -> u32 {
+    #[cfg(target_os = "haiku")]
+    unsafe {
+        sys::renku_db_watcher_take_events()
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        0
+    }
+}
+
+pub fn stop_watcher() {
+    #[cfg(target_os = "haiku")]
+    unsafe {
+        let _ = sys::renku_db_watcher_stop();
+    }
+}
+
+pub fn install_deskbar_ipc(position: DeskbarPosition, expanded: bool, always_on_top: bool) {
+    #[cfg(target_os = "haiku")]
+    unsafe {
+        let _ = sys::renku_db_ipc_install(
+            position.to_haiku_location(),
+            u8::from(expanded),
+            u8::from(always_on_top),
+        );
+    }
+    #[cfg(not(target_os = "haiku"))]
+    let _ = (position, expanded, always_on_top);
+}
+
+pub fn update_deskbar_ipc_state(position: DeskbarPosition, expanded: bool, always_on_top: bool) {
+    #[cfg(target_os = "haiku")]
+    unsafe {
+        sys::renku_db_ipc_update_state(
+            position.to_haiku_location(),
+            u8::from(expanded),
+            u8::from(always_on_top),
+        );
+    }
+    #[cfg(not(target_os = "haiku"))]
+    let _ = (position, expanded, always_on_top);
+}
+
+pub fn poll_deskbar_ipc_command() -> Option<DeskbarIpcCommand> {
+    #[cfg(target_os = "haiku")]
+    {
+        let mut raw = sys::DbIpcCommandRaw::default();
+        if unsafe { sys::renku_db_ipc_poll_command(&mut raw) } == 0 {
+            return None;
+        }
+        match raw.kind {
+            1 => DeskbarPosition::from_haiku_location(raw.value).map(|position| {
+                DeskbarIpcCommand::SetLocation {
+                    position,
+                    expanded: raw.flag != 0,
+                }
+            }),
+            2 => Some(DeskbarIpcCommand::Expand(raw.flag != 0)),
+            3 => Some(DeskbarIpcCommand::AlwaysOnTop(raw.flag != 0)),
+            4 => Some(DeskbarIpcCommand::AutoRaise(raw.flag != 0)),
+            5 => Some(DeskbarIpcCommand::AutoHide(raw.flag != 0)),
+            _ => None,
+        }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        None
+    }
+}
+
+pub fn system_power(reboot: bool) {
+    #[cfg(target_os = "haiku")]
+    unsafe {
+        let _ = sys::renku_db_system_power(i32::from(reboot));
+    }
+    #[cfg(not(target_os = "haiku"))]
+    let _ = reboot;
+}

@@ -1,0 +1,23 @@
+[package]
+name = "renku-deskbar"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Modern Rust + GPUI Deskbar for RenkuOS with Pinned Apps, all 6 screen positions, and live roll-over window previews"
+
+[[bin]]
+name = "renku-deskbar"
+path = "src/bin/renku-deskbar.rs"
+
+[dependencies]
+gpui = { version = "0.3.0", default-features = false }
+gpui-renku = { git = "https://github.com/ltouati/renku-gpui", branch = "main" }
+renku-kit = { git = "https://github.com/ltouati/renku-gpui", branch = "main" }
+image = { version = "0.25", default-features = false, features = ["png"] }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+smallvec = "1"
+
+[build-dependencies]
+cc = "1"
