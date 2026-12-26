@@ -14,6 +14,7 @@ pub const EV_POWER: u32 = 1 << 3;
 pub const EV_IPC: u32 = 1 << 4;
 pub const EV_REPLICANTS: u32 = 1 << 5;
 pub const EV_TRAY_CLICK: u32 = 1 << 6;
+pub const EV_SCREEN_CHANGED: u32 = 1 << 7;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ScreenInfo {
@@ -276,6 +277,7 @@ mod sys {
             out_w: *mut f32,
             out_h: *mut f32,
         );
+        pub fn renku_db_check_slide_hide_watchdog();
         pub fn renku_db_system_power(reboot: i32) -> i32;
     }
 
@@ -712,6 +714,13 @@ pub fn poll_deskbar_ipc_command() -> Option<DeskbarIpcCommand> {
     #[cfg(not(target_os = "haiku"))]
     {
         None
+    }
+}
+
+pub fn check_slide_hide_watchdog() {
+    #[cfg(target_os = "haiku")]
+    unsafe {
+        sys::renku_db_check_slide_hide_watchdog();
     }
 }
 

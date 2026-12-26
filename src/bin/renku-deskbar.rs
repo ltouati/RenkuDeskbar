@@ -385,6 +385,21 @@ impl SharedState {
         }
     }
 
+    fn refresh_screen_if_changed(&mut self, cx: &mut App) -> bool {
+        let next = bridge::query_screen();
+        let changed = (next.bounds.w - self.screen.bounds.w).abs() >= 1.0
+            || (next.bounds.h - self.screen.bounds.h).abs() >= 1.0;
+        if !changed {
+            return false;
+        }
+        self.screen = next;
+        self.hide_popover(cx);
+        self.recompute_bar_frame();
+        self.last_tray_config = None;
+        self.sync_replicant_tray();
+        true
+    }
+
     fn refresh_replicants(&mut self) -> bool {
         let next = bridge::query_replicant_tray_metrics();
         let changed = next != self.replicants;
@@ -815,7 +830,8 @@ impl DeskbarView {
                         HoverTransition::NoChange => {}
                     }
 
-                    // 5. Event-driven OS watcher updates + native replicants + zero-IPC clock check
+                    // 5. Event-driven OS watcher updates + screen changes + native replicants + zero-IPC clock
+                    bridge::check_slide_hide_watchdog();
                     let ev = bridge::take_watcher_events();
                     let mut bar_dirty = false;
                     if (ev & bridge::EV_TRAY_CLICK) != 0
@@ -823,6 +839,9 @@ impl DeskbarView {
                     {
                         let _ = st.hover_ctrl.dismiss();
                         st.hide_popover(cx);
+                    }
+                    if (ev & bridge::EV_SCREEN_CHANGED) != 0 && st.refresh_screen_if_changed(cx) {
+                        bar_dirty = true;
                     }
                     if (ev & bridge::EV_REPLICANTS) != 0 && st.refresh_replicants() {
                         bar_dirty = true;
@@ -837,6 +856,9 @@ impl DeskbarView {
                     }
                     if now.duration_since(st.last_clock_refresh) >= Duration::from_secs(1) {
                         st.last_clock_refresh = now;
+                        if st.refresh_screen_if_changed(cx) {
+                            bar_dirty = true;
+                        }
                         if st.refresh_clock_only() {
                             bar_dirty = true;
                         }

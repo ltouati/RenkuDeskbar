@@ -148,6 +148,9 @@ static const uint32 kMsgRealignReplicants = 'Algn';
 // Internal messages dispatched asynchronously onto Window 0's RenkuReplicantTray
 static const uint32 kMsgLoadSavedReplicants = 'rldr';
 static const uint32 kMsgTrayConfigure = 'rtcf';
+// Temporary Deskbar visibility toggle during workspace slide transitions
+static const uint32 kMsgSetSlideHidden = 'RShd';
+static constexpr bigtime_t kSlideHideWatchdogUs = 2500000LL;
 
 // Layout constants mirrored 1-for-1 in src/replicants.rs
 static constexpr float kMaxReplicantWidth = 129.0f;
@@ -173,8 +176,9 @@ static constexpr uint32_t kEvTray       = 1u << 1;
 static constexpr uint32_t kEvNotif      = 1u << 2;
 static constexpr uint32_t kEvPower      = 1u << 3;
 static constexpr uint32_t kEvIpc        = 1u << 4;
-static constexpr uint32_t kEvReplicants = 1u << 5;
-static constexpr uint32_t kEvTrayClick  = 1u << 6;
+static constexpr uint32_t kEvReplicants    = 1u << 5;
+static constexpr uint32_t kEvTrayClick     = 1u << 6;
+static constexpr uint32_t kEvScreenChanged = 1u << 7;
 
 // ACPI battery ioctls
 enum {
@@ -334,6 +338,7 @@ static std::mutex gTrayMetricsMutex;
 static uint32_t gTrayCount = 0;
 static float gTrayContentW = 0.0f;
 static float gTrayContentH = 0.0f;
+static std::atomic<bigtime_t> gSlideHideDeadlineUs{0};
 
 static rgb_color
 rgb_from_hex(uint32_t hex)
@@ -352,14 +357,21 @@ class TrayClickFilter : public BMessageFilter {
 public:
 	explicit TrayClickFilter(BView* tray)
 		:
-		BMessageFilter(B_ANY_DELIVERY, B_ANY_SOURCE, B_MOUSE_DOWN),
+		BMessageFilter(B_ANY_DELIVERY, B_ANY_SOURCE),
 		fTray(tray)
 	{
 	}
 
-	filter_result Filter(BMessage* /*message*/, BHandler** target) override
+	filter_result Filter(BMessage* message, BHandler** target) override
 	{
-		if (fTray != nullptr && target != nullptr && *target != nullptr) {
+		if (message == nullptr)
+			return B_DISPATCH_MESSAGE;
+		if (message->what == B_SCREEN_CHANGED) {
+			gWatcherEvents.fetch_or(kEvScreenChanged, std::memory_order_release);
+			return B_DISPATCH_MESSAGE;
+		}
+		if (message->what == B_MOUSE_DOWN && fTray != nullptr
+			&& target != nullptr && *target != nullptr) {
 			BView* view = dynamic_cast<BView*>(*target);
 			for (BView* cur = view; cur != nullptr; cur = cur->Parent()) {
 				if (cur == fTray) {
@@ -642,6 +654,35 @@ public:
 			case kMsgTrayConfigure:
 				_HandleConfigure(message);
 				return;
+
+			case kMsgSetSlideHidden: {
+				bool hidden = false;
+				message->FindBool("hidden", &hidden);
+				if (Window() != nullptr) {
+					if (hidden) {
+						gSlideHideDeadlineUs.store(
+							system_time() + kSlideHideWatchdogUs,
+							std::memory_order_release);
+						gWatcherEvents.fetch_or(kEvTrayClick, std::memory_order_release);
+						if (!Window()->IsHidden()) {
+							Window()->Hide();
+							Window()->Sync();
+						}
+					} else {
+						gSlideHideDeadlineUs.store(0, std::memory_order_release);
+						if (Window()->IsHidden()) {
+							Window()->Show();
+							Window()->Sync();
+						}
+					}
+				}
+				if (message->IsSourceWaiting()) {
+					BMessage reply(B_REPLY);
+					reply.AddInt32("error", B_OK);
+					message->SendReply(&reply);
+				}
+				return;
+			}
 
 			case kMsgRealignReplicants:
 				RealignReplicants();
@@ -1447,7 +1488,8 @@ public:
 			case kMsgCountItems:
 			case kMsgMaxItemSize:
 			case kMsgRemoveItem:
-			case kMsgItemLocation: {
+			case kMsgItemLocation:
+			case kMsgSetSlideHidden: {
 				// Forward asynchronously onto Window 0's RenkuReplicantTray so be_app
 				// is never blocked while add-ons instantiate or invoke BDeskbar APIs.
 				BMessenger target;
@@ -2326,6 +2368,28 @@ renku_db_replicant_tray_metrics(uint32_t* out_count, float* out_w, float* out_h)
 		*out_w = gTrayContentW;
 	if (out_h != nullptr)
 		*out_h = gTrayContentH;
+}
+
+void
+renku_db_check_slide_hide_watchdog(void)
+{
+	bigtime_t deadline = gSlideHideDeadlineUs.load(std::memory_order_acquire);
+	if (deadline <= 0 || system_time() < deadline)
+		return;
+	if (!gSlideHideDeadlineUs.compare_exchange_strong(deadline, 0,
+			std::memory_order_acq_rel)) {
+		return;
+	}
+	BMessenger target;
+	{
+		std::lock_guard<std::mutex> lock(gIpcMutex);
+		target = gTrayMessenger;
+	}
+	if (target.IsValid()) {
+		BMessage restore(kMsgSetSlideHidden);
+		restore.AddBool("hidden", false);
+		target.SendMessage(&restore, static_cast<BHandler*>(nullptr), kIpcTimeout);
+	}
 }
 
 int32_t

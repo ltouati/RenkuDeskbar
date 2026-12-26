@@ -42,12 +42,38 @@ pub const VERTICAL_STATUS_PADDING_Y: f32 = 6.0;
 /// Gap between the replicant grid and the clock row inside vertical `status_tray`.
 pub const VERTICAL_STATUS_GAP_Y: f32 = 5.0;
 
+/// Failsafe auto-restore timeout (ms) if a workspace-slide caller hides
+/// Deskbar and exits unexpectedly without restoring it.
+pub const SLIDE_HIDE_WATCHDOG_MS: u64 = 2_500;
+
 /// Live content dimensions reported by the native Haiku `RenkuReplicantTray`.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct ReplicantTrayMetrics {
     pub count: u32,
     pub content_w: f32,
     pub content_h: f32,
+}
+
+/// Pure-Rust watchdog tracking temporary hidden state during workspace slides
+/// so Deskbar is guaranteed to restore itself even if a slide caller crashes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SlideHideWatchdog {
+    hidden_since_ms: Option<u64>,
+}
+
+impl SlideHideWatchdog {
+    pub fn is_hidden(&self) -> bool {
+        self.hidden_since_ms.is_some()
+    }
+
+    pub fn set_hidden(&mut self, hidden: bool, now_ms: u64) {
+        self.hidden_since_ms = if hidden { Some(now_ms) } else { None };
+    }
+
+    pub fn should_auto_restore(&self, now_ms: u64) -> bool {
+        self.hidden_since_ms
+            .is_some_and(|since| now_ms.saturating_sub(since) >= SLIDE_HIDE_WATCHDOG_MS)
+    }
 }
 
 /// Deterministic width of the right-aligned horizontal clock/date box so the
@@ -282,5 +308,48 @@ mod tests {
         // First 5 fit on row 0, 6th wraps to row 1 at y = 28 + 2 = 30
         assert_eq!(v_pos[5].0, VERTICAL_TRAY_PAD_X);
         assert_eq!(v_pos[5].1, VERTICAL_ROW_HEIGHT + VERTICAL_ROW_GAP + 2.0);
+    }
+
+    #[test]
+    fn screen_resolution_change_reanchors_bar_and_replicant_tray_without_floating() {
+        use crate::position::compute_bar_rect_with_tray_height;
+
+        let s_2048 = ScreenRect::new(0.0, 0.0, 2048.0, 1280.0);
+        let s_2880 = ScreenRect::new(0.0, 0.0, 2880.0, 1800.0);
+        let clock_w = clock_box_width(true, false);
+
+        let bar_a = compute_bar_rect_with_tray_height(s_2048, DeskbarPosition::Bottom, true, 6, 0, 0.0);
+        let bar_b = compute_bar_rect_with_tray_height(s_2880, DeskbarPosition::Bottom, true, 6, 0, 0.0);
+        assert_eq!(bar_a, ScreenRect::new(0.0, 1236.0, 2048.0, 44.0));
+        assert_eq!(bar_b, ScreenRect::new(0.0, 1756.0, 2880.0, 44.0));
+
+        let tray_b = compute_tray_frame_horizontal(bar_b.w, bar_b.h, clock_w, 187.0)
+            .expect("horizontal tray on 2880x1800");
+        assert!(
+            (tray_b.right() - (2880.0 - BAR_EDGE_PAD_X - clock_w - TRAY_TO_CLOCK_GAP)).abs() < 0.01
+        );
+
+        let rt_b = compute_bar_rect_with_tray_height(s_2880, DeskbarPosition::RightTop, true, 6, 0, 52.0);
+        assert_eq!(rt_b.right(), 2880.0);
+        assert_eq!(rt_b.y, 0.0);
+
+        let lb_b = compute_bar_rect_with_tray_height(s_2880, DeskbarPosition::LeftBottom, true, 6, 0, 52.0);
+        assert_eq!(lb_b.x, 0.0);
+        assert_eq!(lb_b.bottom(), 1800.0);
+    }
+
+    #[test]
+    fn slide_hide_watchdog_auto_restores_deskbar_after_timeout() {
+        let mut wd = SlideHideWatchdog::default();
+        assert!(!wd.is_hidden());
+
+        wd.set_hidden(true, 1_000);
+        assert!(wd.is_hidden());
+        assert!(!wd.should_auto_restore(2_000));
+        assert!(wd.should_auto_restore(1_000 + SLIDE_HIDE_WATCHDOG_MS));
+
+        wd.set_hidden(false, 2_500);
+        assert!(!wd.is_hidden());
+        assert!(!wd.should_auto_restore(10_000));
     }
 }
