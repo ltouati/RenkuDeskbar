@@ -73,4 +73,7 @@ Classic Deskbar restored for next boot.	RenkuDeskbar		次回起動時に従来�
 Pinned apps restored to defaults.	RenkuDeskbar		固定アプリを初期状態に戻しました。
 Defaults restored.	RenkuDeskbar		初期設定に戻しました。
 Switched to RenkuDeskbar.	RenkuDeskbar		RenkuDeskbar に切り替えました。
+Switching to RenkuDeskbar…	RenkuDeskbar		RenkuDeskbar に切り替えています…
 Could not launch RenkuDeskbar.	RenkuDeskbar		RenkuDeskbar を起動できませんでした。
+Could not save settings.	RenkuDeskbar		設定を保存できませんでした。
+Could not update boot setting.	RenkuDeskbar		起動設定を更新できませんでした。

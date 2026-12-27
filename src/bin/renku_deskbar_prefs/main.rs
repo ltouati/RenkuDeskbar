@@ -23,11 +23,12 @@ use renku_deskbar::icons::{DeskbarIcon, deskbar_icon_image};
 use renku_deskbar::pinned::PinnedStore;
 use renku_deskbar::position::{DeskbarPosition, DeskbarSettings};
 use renku_kit::{
-    B_DARKEN_2_TINT, ButtonStyle, ControlLookMetrics, HaikuTheme, TabViewState, renku_box,
-    renku_button, renku_checkbox, renku_group_frame, renku_separator, renku_tab_view, tint_color,
+    B_DARKEN_2_TINT, ButtonStyle, HaikuTheme, TabViewState, renku_box, renku_button,
+    renku_checkbox, renku_group_frame, renku_separator, renku_tab_view, tint_color,
 };
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 const PREFS_SIGNATURE: &str = "application/x-vnd.RenkuOS-DeskbarPrefs";
 const PREFS_WINDOW_WIDTH: f32 = 600.0;
@@ -35,6 +36,11 @@ const PREFS_WINDOW_HEIGHT: f32 = 476.0;
 const STATUS_ACTIVE_GREEN: u32 = 0x3FB950;
 const STATUS_CLASSIC_AMBER: u32 = 0xD99B00;
 const STATUS_OFFLINE_GRAY: u32 = 0x8A94A6;
+const ERROR_BORDER_RED: u32 = 0xC93B34;
+const ERROR_TEXT_LIGHT: u32 = 0x9B1C1C;
+const ERROR_BG_LIGHT: u32 = 0xFDECEC;
+const ERROR_BG_DARK: u32 = 0x452224;
+const MAX_HEADLESS_FRAMES: u32 = 300;
 
 /// Spatial 2×3 layout matching screen corners (top row left-to-right, bottom row left-to-right).
 const POSITION_GRID_ROWS: [[DeskbarPosition; 3]; 2] = [
@@ -65,29 +71,73 @@ fn format_clock_preview(tray: &TrayStatus, show_seconds: bool) -> String {
     }
 }
 
-/// Estimates worst-case vertical height required by either tab so unit tests
-/// catch cropping regressions across standard Haiku font sizes (12–18 pt).
-#[cfg_attr(not(test), allow(dead_code))]
-fn estimated_required_height(m: &ControlLookMetrics, has_feedback: bool) -> f32 {
-    let outer_pad = 2.0 * m.window_spacing;
-    let tab_bar_h = (m.plain_font + 18.0).ceil();
-    let tab_inner_pad = 2.0 * m.window_spacing + 2.0;
-    let feedback_h = if has_feedback {
-        (m.sub_font * 1.45 + 18.0 + 8.0).ceil()
+fn parse_headless_frames(raw: &str) -> u32 {
+    raw.parse::<u32>()
+        .unwrap_or(10)
+        .clamp(1, MAX_HEADLESS_FRAMES)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PositionCardColors {
+    bg: u32,
+    border: u32,
+    fg: u32,
+    icon_fg: u32,
+}
+
+fn position_card_colors(theme: &HaikuTheme, selected: bool) -> PositionCardColors {
+    let bg = if selected {
+        if theme.is_dark() {
+            tint_color(theme.control_highlight, 1.48)
+        } else {
+            tint_color(theme.control_highlight, 0.16)
+        }
     } else {
-        0.0
+        theme.control_bg
     };
-    let pos_group_h = 20.0 + m.plain_font * 1.25 + 2.0 * 40.0 + 16.0;
-    let behavior_group_h =
-        20.0 + m.plain_font * 1.25 + 3.0 * (m.plain_font + 8.0) + m.sub_font * 1.3 + m.button_height + 36.0;
-    let layout_tab_h = pos_group_h + 12.0 + behavior_group_h;
+    let border = if selected {
+        theme.control_highlight
+    } else {
+        tint_color(theme.panel_bg, B_DARKEN_2_TINT)
+    };
+    let fg = if selected && theme.is_dark() {
+        0xFFFFFF
+    } else {
+        theme.control_text
+    };
+    let icon_fg = if selected {
+        if theme.is_dark() {
+            0xFFFFFF
+        } else {
+            theme.control_highlight
+        }
+    } else {
+        theme.control_text
+    };
+    PositionCardColors {
+        bg,
+        border,
+        fg,
+        icon_fg,
+    }
+}
 
-    let clock_group_h = 20.0 + m.plain_font * 1.25 + 2.0 * (m.plain_font + 8.0) + 22.0;
-    let startup_group_h =
-        20.0 + m.plain_font * 1.25 + (m.plain_font + 8.0) + m.sub_font * 2.6 + m.button_height + 36.0;
-    let startup_tab_h = clock_group_h + 12.0 + startup_group_h;
+/// Persists `next` to `path` atomically and commits it to `current` ONLY when
+/// the save succeeds, preventing silent in-memory/on-disk divergence.
+fn commit_settings_change(
+    current: &mut DeskbarSettings,
+    next: DeskbarSettings,
+    path: &Path,
+) -> Result<(), String> {
+    next.save(path)?;
+    *current = next;
+    Ok(())
+}
 
-    outer_pad + tab_bar_h + tab_inner_pad + layout_tab_h.max(startup_tab_h) + feedback_h
+#[derive(Debug, Clone)]
+struct StatusFeedback {
+    message: String,
+    is_error: bool,
 }
 
 struct DeskbarPrefsView {
@@ -103,7 +153,7 @@ struct DeskbarPrefsView {
     runtime_status: DeskbarRuntimeStatus,
     sample_tray: TrayStatus,
     tabs: TabViewState,
-    status_feedback: Option<String>,
+    status_feedback: Option<StatusFeedback>,
     focus_handle: FocusHandle,
 }
 
@@ -158,14 +208,32 @@ impl DeskbarPrefsView {
         }
     }
 
-    fn save_settings_and_notify(&mut self) {
-        match self.settings.save(&self.settings_path) {
+    fn set_feedback(&mut self, key: &'static str, is_error: bool) {
+        self.status_feedback = Some(StatusFeedback {
+            message: self.catalog.tr(key).to_string(),
+            is_error,
+        });
+    }
+
+    fn refresh_live_state(&mut self) {
+        self.pinned_count = PinnedStore::load_or_default(&self.pinned_path).apps().len();
+        self.boot_enabled = is_boot_autostart_enabled(&self.launch_override_path);
+        self.runtime_status = bridge::deskbar_runtime_status();
+        bridge::refresh_local_clock(&mut self.sample_tray);
+    }
+
+    fn apply_settings(&mut self, next: DeskbarSettings, success_key: &'static str) {
+        match commit_settings_change(&mut self.settings, next, &self.settings_path) {
             Ok(()) => {
                 let _ = bridge::notify_settings_changed();
-                self.status_feedback = Some(self.catalog.tr("Settings saved.").to_string());
+                self.set_feedback(success_key, false);
             }
             Err(err) => {
-                self.status_feedback = Some(format!("Error: {err}"));
+                eprintln!(
+                    "[RenkuDeskbarPrefs] failed to save {}: {err}",
+                    self.settings_path.display()
+                );
+                self.set_feedback("Could not save settings.", true);
             }
         }
     }
@@ -175,15 +243,19 @@ impl DeskbarPrefsView {
         match set_boot_autostart(&self.launch_override_path, next) {
             Ok(()) => {
                 self.boot_enabled = is_boot_autostart_enabled(&self.launch_override_path);
-                let msg = if self.boot_enabled {
-                    self.catalog.tr("RenkuDeskbar enabled at boot.")
+                let key = if self.boot_enabled {
+                    "RenkuDeskbar enabled at boot."
                 } else {
-                    self.catalog.tr("Classic Deskbar restored for next boot.")
+                    "Classic Deskbar restored for next boot."
                 };
-                self.status_feedback = Some(msg.to_string());
+                self.set_feedback(key, false);
             }
             Err(err) => {
-                self.status_feedback = Some(format!("Error: {err}"));
+                eprintln!(
+                    "[RenkuDeskbarPrefs] failed to update {}: {err}",
+                    self.launch_override_path.display()
+                );
+                self.set_feedback("Could not update boot setting.", true);
             }
         }
     }
@@ -194,35 +266,42 @@ impl DeskbarPrefsView {
             Ok(()) => {
                 self.pinned_count = defaults.apps().len();
                 let _ = bridge::notify_settings_changed();
-                self.status_feedback =
-                    Some(self.catalog.tr("Pinned apps restored to defaults.").to_string());
+                self.set_feedback("Pinned apps restored to defaults.", false);
             }
             Err(err) => {
-                self.status_feedback = Some(format!("Error: {err}"));
+                eprintln!(
+                    "[RenkuDeskbarPrefs] failed to reset {}: {err}",
+                    self.pinned_path.display()
+                );
+                self.set_feedback("Could not save settings.", true);
             }
         }
     }
 
     fn restore_defaults(&mut self) {
-        self.settings = DeskbarSettings::default();
-        match self.settings.save(&self.settings_path) {
-            Ok(()) => {
-                let _ = bridge::notify_settings_changed();
-                self.status_feedback = Some(self.catalog.tr("Defaults restored.").to_string());
-            }
-            Err(err) => {
-                self.status_feedback = Some(format!("Error: {err}"));
-            }
-        }
+        self.apply_settings(DeskbarSettings::default(), "Defaults restored.");
     }
 
-    fn switch_to_renku_now(&mut self) {
+    fn switch_to_renku_now(&mut self, cx: &mut Context<Self>) {
         if bridge::switch_to_renku_deskbar() {
-            self.runtime_status = DeskbarRuntimeStatus::RenkuDeskbarActive;
-            self.status_feedback = Some(self.catalog.tr("Switched to RenkuDeskbar.").to_string());
+            self.set_feedback("Switching to RenkuDeskbar…", false);
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(1200))
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    view.runtime_status = bridge::deskbar_runtime_status();
+                    if view.runtime_status == DeskbarRuntimeStatus::RenkuDeskbarActive {
+                        view.set_feedback("Switched to RenkuDeskbar.", false);
+                    } else {
+                        view.set_feedback("Could not launch RenkuDeskbar.", true);
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
         } else {
-            self.status_feedback =
-                Some(self.catalog.tr("Could not launch RenkuDeskbar.").to_string());
+            self.set_feedback("Could not launch RenkuDeskbar.", true);
         }
     }
 
@@ -239,34 +318,7 @@ impl DeskbarPrefsView {
     ) -> impl IntoElement {
         let m = self.theme.metrics();
         let selected = self.settings.position == pos;
-        let bg = if selected {
-            if self.theme.is_dark() {
-                tint_color(self.theme.control_highlight, 1.48)
-            } else {
-                tint_color(self.theme.control_highlight, 0.16)
-            }
-        } else {
-            self.theme.control_bg
-        };
-        let border = if selected {
-            self.theme.control_highlight
-        } else {
-            tint_color(self.theme.panel_bg, B_DARKEN_2_TINT)
-        };
-        let fg = if selected && self.theme.is_dark() {
-            0xFFFFFF
-        } else {
-            self.theme.control_text
-        };
-        let icon_fg = if selected {
-            if self.theme.is_dark() {
-                0xFFFFFF
-            } else {
-                self.theme.control_highlight
-            }
-        } else {
-            self.theme.control_text
-        };
+        let colors = position_card_colors(&self.theme, selected);
         let label = self.catalog.tr(pos.label_key()).to_string();
 
         div()
@@ -276,9 +328,9 @@ impl DeskbarPrefsView {
             .h(px(40.0))
             .px(px(10.0))
             .rounded(px(3.0))
-            .bg(rgb(bg))
+            .bg(rgb(colors.bg))
             .border_1()
-            .border_color(rgb(border))
+            .border_color(rgb(colors.border))
             .flex()
             .flex_row()
             .items_center()
@@ -286,8 +338,9 @@ impl DeskbarPrefsView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _ev, _win, cx| {
-                    this.settings.position = pos;
-                    this.save_settings_and_notify();
+                    let mut next = this.settings.clone();
+                    next.position = pos;
+                    this.apply_settings(next, "Settings saved.");
                     cx.notify();
                 }),
             )
@@ -295,7 +348,7 @@ impl DeskbarPrefsView {
                 img(deskbar_icon_image(
                     DeskbarIcon::PositionGlyph(pos),
                     20,
-                    icon_fg,
+                    colors.icon_fg,
                 ))
                 .w(px(20.0))
                 .h(px(20.0))
@@ -309,7 +362,7 @@ impl DeskbarPrefsView {
                     } else {
                         FontWeight::NORMAL
                     })
-                    .text_color(rgb(fg))
+                    .text_color(rgb(colors.fg))
                     .whitespace_nowrap()
                     .overflow_hidden()
                     .child(SharedString::from(label)),
@@ -367,8 +420,9 @@ impl DeskbarPrefsView {
                     self.catalog.tr("Always on top"),
                     self.settings.always_on_top,
                     cx.listener(|this, _ev, _win, cx| {
-                        this.settings.always_on_top = !this.settings.always_on_top;
-                        this.save_settings_and_notify();
+                        let mut next = this.settings.clone();
+                        next.always_on_top = !next.always_on_top;
+                        this.apply_settings(next, "Settings saved.");
                         cx.notify();
                     }),
                 ))
@@ -377,8 +431,9 @@ impl DeskbarPrefsView {
                     self.catalog.tr("Show live window previews on hover"),
                     self.settings.show_window_previews,
                     cx.listener(|this, _ev, _win, cx| {
-                        this.settings.show_window_previews = !this.settings.show_window_previews;
-                        this.save_settings_and_notify();
+                        let mut next = this.settings.clone();
+                        next.show_window_previews = !next.show_window_previews;
+                        this.apply_settings(next, "Settings saved.");
                         cx.notify();
                     }),
                 ))
@@ -392,8 +447,9 @@ impl DeskbarPrefsView {
                             self.catalog.tr("Expand vertical rail"),
                             self.settings.expanded,
                             cx.listener(|this, _ev, _win, cx| {
-                                this.settings.expanded = !this.settings.expanded;
-                                this.save_settings_and_notify();
+                                let mut next = this.settings.clone();
+                                next.expanded = !next.expanded;
+                                this.apply_settings(next, "Settings saved.");
                                 cx.notify();
                             }),
                         ))
@@ -538,8 +594,9 @@ impl DeskbarPrefsView {
                                     self.catalog.tr("Show date in clock"),
                                     self.settings.show_date,
                                     cx.listener(|this, _ev, _win, cx| {
-                                        this.settings.show_date = !this.settings.show_date;
-                                        this.save_settings_and_notify();
+                                        let mut next = this.settings.clone();
+                                        next.show_date = !next.show_date;
+                                        this.apply_settings(next, "Settings saved.");
                                         cx.notify();
                                     }),
                                 ))
@@ -548,8 +605,9 @@ impl DeskbarPrefsView {
                                     self.catalog.tr("Show seconds"),
                                     self.settings.show_seconds,
                                     cx.listener(|this, _ev, _win, cx| {
-                                        this.settings.show_seconds = !this.settings.show_seconds;
-                                        this.save_settings_and_notify();
+                                        let mut next = this.settings.clone();
+                                        next.show_seconds = !next.show_seconds;
+                                        this.apply_settings(next, "Settings saved.");
                                         cx.notify();
                                     }),
                                 )),
@@ -608,7 +666,7 @@ impl DeskbarPrefsView {
                 self.catalog.tr("Switch to RenkuDeskbar Now"),
                 ButtonStyle::Default,
                 cx.listener(|this, _ev, _win, cx| {
-                    this.switch_to_renku_now();
+                    this.switch_to_renku_now(cx);
                     cx.notify();
                 }),
             ));
@@ -697,6 +755,7 @@ impl Render for DeskbarPrefsView {
             move |idx, _ev, _win, app| {
                 entity.update(app, |this, cx| {
                     this.tabs.select(idx);
+                    this.refresh_live_state();
                     cx.notify();
                 });
             },
@@ -715,27 +774,36 @@ impl Render for DeskbarPrefsView {
             .child(tab_view);
 
         if let Some(feedback) = &self.status_feedback {
-            let banner_bg = if self.theme.is_dark() {
-                self.theme.control_bg
+            let (banner_bg, banner_border, banner_fg) = if feedback.is_error {
+                if self.theme.is_dark() {
+                    (ERROR_BG_DARK, ERROR_BORDER_RED, 0xFFD6D6)
+                } else {
+                    (ERROR_BG_LIGHT, ERROR_BORDER_RED, ERROR_TEXT_LIGHT)
+                }
+            } else if self.theme.is_dark() {
+                (
+                    self.theme.control_bg,
+                    self.theme.control_highlight,
+                    self.theme.control_text,
+                )
             } else {
-                tint_color(self.theme.control_highlight, 0.14)
-            };
-            let banner_fg = if self.theme.is_dark() {
-                self.theme.control_text
-            } else {
-                self.theme.control_highlight
+                (
+                    tint_color(self.theme.control_highlight, 0.14),
+                    self.theme.control_highlight,
+                    self.theme.control_highlight,
+                )
             };
             root = root.child(
                 div()
                     .bg(rgb(banner_bg))
                     .border_1()
-                    .border_color(rgb(self.theme.control_highlight))
+                    .border_color(rgb(banner_border))
                     .rounded(px(2.0))
                     .px(px(10.0))
                     .py(px(5.0))
                     .text_size(px(m.sub_font))
                     .text_color(rgb(banner_fg))
-                    .child(feedback.clone()),
+                    .child(feedback.message.clone()),
             );
         }
 
@@ -756,8 +824,7 @@ fn main() -> std::process::ExitCode {
                 headless_frames = Some(
                     args[i + 1]
                         .to_str()
-                        .and_then(|s| s.parse::<u32>().ok())
-                        .unwrap_or(10),
+                        .map_or(10, parse_headless_frames),
                 );
                 i += 2;
             }
@@ -845,6 +912,37 @@ fn main() -> std::process::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use renku_kit::ControlLookMetrics;
+
+    fn estimated_required_height(m: &ControlLookMetrics, has_feedback: bool) -> f32 {
+        let outer_pad = 2.0 * m.window_spacing;
+        let tab_bar_h = (m.plain_font + 18.0).ceil();
+        let tab_inner_pad = 2.0 * m.window_spacing + 2.0;
+        let feedback_h = if has_feedback {
+            (m.sub_font * 1.45 + 18.0 + 8.0).ceil()
+        } else {
+            0.0
+        };
+        let pos_group_h = 20.0 + m.plain_font * 1.25 + 2.0 * 40.0 + 16.0;
+        let behavior_group_h = 20.0
+            + m.plain_font * 1.25
+            + 3.0 * (m.plain_font + 8.0)
+            + m.sub_font * 1.3
+            + m.button_height
+            + 36.0;
+        let layout_tab_h = pos_group_h + 12.0 + behavior_group_h;
+
+        let clock_group_h = 20.0 + m.plain_font * 1.25 + 2.0 * (m.plain_font + 8.0) + 22.0;
+        let startup_group_h = 20.0
+            + m.plain_font * 1.25
+            + (m.plain_font + 8.0)
+            + m.sub_font * 2.6
+            + m.button_height
+            + 36.0;
+        let startup_tab_h = clock_group_h + 12.0 + startup_group_h;
+
+        outer_pad + tab_bar_h + tab_inner_pad + layout_tab_h.max(startup_tab_h) + feedback_h
+    }
 
     #[test]
     fn position_grid_covers_all_six_native_positions_once() {
@@ -862,13 +960,18 @@ mod tests {
     }
 
     #[test]
-    fn tab_cli_argument_and_clock_preview_format_cleanly() {
+    fn cli_parsers_and_clock_preview_format_cleanly() {
         assert_eq!(parse_tab_arg("0"), 0);
         assert_eq!(parse_tab_arg("layout"), 0);
         assert_eq!(parse_tab_arg("1"), 1);
         assert_eq!(parse_tab_arg("startup"), 1);
         assert_eq!(parse_tab_arg("clock"), 1);
         assert_eq!(parse_tab_arg("boot"), 1);
+
+        assert_eq!(parse_headless_frames("0"), 1);
+        assert_eq!(parse_headless_frames("25"), 25);
+        assert_eq!(parse_headless_frames("999999"), MAX_HEADLESS_FRAMES);
+        assert_eq!(parse_headless_frames("invalid"), 10);
 
         let tray = TrayStatus {
             hour: 9,
@@ -881,25 +984,57 @@ mod tests {
     }
 
     #[test]
-    fn selected_position_card_meets_wcag_contrast_in_light_and_dark() {
+    fn position_card_colors_meet_wcag_contrast_in_light_and_dark() {
         for dark in [false, true] {
             let theme = if dark {
                 HaikuTheme::dark()
             } else {
                 HaikuTheme::light()
             };
-            let bg = if dark {
-                tint_color(theme.control_highlight, 1.48)
-            } else {
-                tint_color(theme.control_highlight, 0.16)
-            };
-            let fg = if dark { 0xFFFFFF } else { theme.control_text };
-            let ratio = renku_kit::wcag_contrast_ratio(fg, bg);
-            assert!(
-                ratio >= 4.5,
-                "selected card contrast {ratio:.2} < 4.5 (dark={dark}, fg={fg:#06x}, bg={bg:#06x})"
-            );
+            for selected in [false, true] {
+                let colors = position_card_colors(&theme, selected);
+                let ratio = renku_kit::wcag_contrast_ratio(colors.fg, colors.bg);
+                assert!(
+                    ratio >= 4.5,
+                    "card contrast {ratio:.2} < 4.5 (dark={dark}, selected={selected}, fg={:#06x}, bg={:#06x})",
+                    colors.fg,
+                    colors.bg
+                );
+            }
         }
+    }
+
+    #[test]
+    fn commit_settings_change_leaves_memory_unchanged_when_save_fails() {
+        let dir = std::env::temp_dir().join(format!(
+            "renku_deskbar_prefs_commit_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        #[cfg(unix)]
+        {
+            let victim = dir.join("victim.json");
+            std::fs::write(&victim, "{}").unwrap();
+            let link = dir.join("settings.json");
+            std::os::unix::fs::symlink(&victim, &link).unwrap();
+
+            let mut current = DeskbarSettings::default();
+            let mut next = current.clone();
+            next.position = DeskbarPosition::Top;
+            assert!(commit_settings_change(&mut current, next, &link).is_err());
+            assert_eq!(current.position, DeskbarPosition::Bottom);
+        }
+
+        let valid = dir.join("ok_settings.json");
+        let mut current = DeskbarSettings::default();
+        let mut next = current.clone();
+        next.show_seconds = true;
+        commit_settings_change(&mut current, next, &valid).expect("valid save commits");
+        assert!(current.show_seconds);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -700,7 +700,6 @@ impl DeskbarView {
             bar_w,
             bar_h,
             replicant_metrics,
-            expanded,
             show_date,
             date_text,
             time_text,
@@ -760,7 +759,6 @@ impl DeskbarView {
                 bar_w,
                 bar_h,
                 replicant_metrics,
-                expanded,
                 show_date,
                 date_text,
                 time_text,
@@ -768,7 +766,6 @@ impl DeskbarView {
                 running_items,
             )
         });
-        let _ = expanded;
         let total_pins = pinned_items.len();
 
         let menu_anchor_y = if is_top_anchor {

@@ -44,56 +44,123 @@ pub fn render_launch_override_config() -> &'static str {
     LAUNCH_OVERRIDE_TEMPLATE
 }
 
-/// Parses a Haiku `launch_daemon` config snippet and returns `true` when it
-/// overrides `service x-vnd.Be-TSKB` to launch `RenkuDeskbar`.
-pub fn parse_launch_override_enabled(contents: &str) -> bool {
-    let mut in_tskb_service = false;
-    let mut waiting_for_brace = false;
-    let mut brace_depth: usize = 0;
+#[derive(Debug, PartialEq, Eq)]
+enum ConfigToken {
+    Word(String),
+    LBrace,
+    RBrace,
+    Semicolon,
+    Newline,
+}
 
-    for raw_line in contents.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        let tokens: Vec<&str> = line.split_whitespace().collect();
-        if !in_tskb_service && !waiting_for_brace {
-            if tokens.len() >= 2 && tokens[0] == "service" && tokens[1] == "x-vnd.Be-TSKB" {
-                if line.contains('{') {
-                    in_tskb_service = true;
-                    brace_depth = line.matches('{').count().saturating_sub(line.matches('}').count());
-                    if brace_depth == 0 {
-                        in_tskb_service = false;
+fn tokenize_launch_config(contents: &str) -> Vec<ConfigToken> {
+    let mut tokens = Vec::new();
+    let mut chars = contents.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '#' => {
+                for c in chars.by_ref() {
+                    if c == '\n' {
+                        tokens.push(ConfigToken::Newline);
+                        break;
                     }
-                } else {
-                    waiting_for_brace = true;
+                }
+            }
+            '\n' => tokens.push(ConfigToken::Newline),
+            '{' => tokens.push(ConfigToken::LBrace),
+            '}' => tokens.push(ConfigToken::RBrace),
+            ';' => tokens.push(ConfigToken::Semicolon),
+            c if c.is_whitespace() => {}
+            '"' => {
+                let mut word = String::new();
+                while let Some(c) = chars.next() {
+                    if c == '\\' {
+                        if let Some(esc) = chars.next() {
+                            word.push(esc);
+                        }
+                    } else if c == '"' {
+                        break;
+                    } else {
+                        word.push(c);
+                    }
+                }
+                tokens.push(ConfigToken::Word(word));
+            }
+            first => {
+                let mut word = String::new();
+                word.push(first);
+                while let Some(&next) = chars.peek() {
+                    if next.is_whitespace() || matches!(next, '{' | '}' | ';' | '#' | '"') {
+                        break;
+                    }
+                    word.push(next);
+                    chars.next();
+                }
+                tokens.push(ConfigToken::Word(word));
+            }
+        }
+    }
+    tokens
+}
+
+/// Parses a Haiku `launch_daemon` config snippet and returns `true` when its
+/// effective `service x-vnd.Be-TSKB` `launch` target is `RenkuDeskbar`.
+pub fn parse_launch_override_enabled(contents: &str) -> bool {
+    let tokens = tokenize_launch_config(contents);
+    let mut i = 0;
+    let mut last_launch: Option<String> = None;
+
+    while i < tokens.len() {
+        if matches!(&tokens[i], ConfigToken::Word(w) if w == "service")
+            && matches!(tokens.get(i + 1), Some(ConfigToken::Word(w)) if w == "x-vnd.Be-TSKB")
+        {
+            i += 2;
+            while matches!(tokens.get(i), Some(ConfigToken::Newline)) {
+                i += 1;
+            }
+            if !matches!(tokens.get(i), Some(ConfigToken::LBrace)) {
+                continue;
+            }
+            i += 1;
+            let mut depth: usize = 1;
+            let mut stmt_start = true;
+            while i < tokens.len() && depth > 0 {
+                match &tokens[i] {
+                    ConfigToken::LBrace => {
+                        depth += 1;
+                        stmt_start = true;
+                        i += 1;
+                    }
+                    ConfigToken::RBrace => {
+                        depth -= 1;
+                        stmt_start = true;
+                        i += 1;
+                    }
+                    ConfigToken::Semicolon | ConfigToken::Newline => {
+                        stmt_start = true;
+                        i += 1;
+                    }
+                    ConfigToken::Word(w) if depth == 1 && stmt_start && w == "launch" => {
+                        if let Some(ConfigToken::Word(target)) = tokens.get(i + 1) {
+                            last_launch = Some(target.clone());
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                        stmt_start = false;
+                    }
+                    ConfigToken::Word(_) => {
+                        stmt_start = false;
+                        i += 1;
+                    }
                 }
             }
             continue;
         }
-        if waiting_for_brace {
-            if line.contains('{') {
-                waiting_for_brace = false;
-                in_tskb_service = true;
-                brace_depth = line.matches('{').count().saturating_sub(line.matches('}').count());
-            } else {
-                waiting_for_brace = false;
-            }
-            continue;
-        }
-
-        if tokens.len() >= 2 && tokens[0] == "launch" && tokens[1] == RENKU_DESKBAR_APP_PATH {
-            return true;
-        }
-
-        brace_depth = brace_depth
-            .saturating_add(line.matches('{').count())
-            .saturating_sub(line.matches('}').count());
-        if brace_depth == 0 {
-            in_tskb_service = false;
-        }
+        i += 1;
     }
-    false
+
+    last_launch.as_deref() == Some(RENKU_DESKBAR_APP_PATH)
 }
 
 fn validate_override_path(path: &Path) -> Result<(), String> {
@@ -102,6 +169,9 @@ fn validate_override_path(path: &Path) -> Result<(), String> {
     }
     if path.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err("launch override path must not contain '..'".to_string());
+    }
+    if path.file_name().is_none() {
+        return Err("launch override path must specify a filename".to_string());
     }
     Ok(())
 }
@@ -121,12 +191,28 @@ pub fn set_boot_autostart(path: &Path, enabled: bool) -> Result<(), String> {
         return atomic_write_private(path, render_launch_override_config().as_bytes());
     }
 
-    if let Some(parent) = path.parent()
-        && let Ok(parent_md) = fs::symlink_metadata(parent)
-        && (parent_md.file_type().is_symlink() || !parent_md.is_dir())
-    {
-        return Err("launch override parent directory is a symlink or non-directory".to_string());
+    let parent = path
+        .parent()
+        .ok_or_else(|| "launch override path has no parent directory".to_string())?;
+    match fs::symlink_metadata(parent) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("inspect launch override directory failed: {e}")),
+        Ok(parent_md) => {
+            if parent_md.file_type().is_symlink() || !parent_md.is_dir() {
+                return Err(
+                    "launch override parent directory is a symlink or non-directory".to_string(),
+                );
+            }
+        }
     }
+
+    let mut dir_opts = OpenOptions::new();
+    dir_opts.read(true);
+    #[cfg(unix)]
+    dir_opts.custom_flags(libc::O_NOFOLLOW);
+    let dir_fd = dir_opts
+        .open(parent)
+        .map_err(|e| format!("open launch override directory failed: {e}"))?;
 
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
@@ -144,15 +230,7 @@ pub fn set_boot_autostart(path: &Path, enabled: bool) -> Result<(), String> {
         Err(e) => return Err(format!("remove launch override failed: {e}")),
     }
 
-    if let Some(parent) = path.parent() {
-        let mut dir_opts = OpenOptions::new();
-        dir_opts.read(true);
-        #[cfg(unix)]
-        dir_opts.custom_flags(libc::O_NOFOLLOW);
-        if let Ok(dir_fd) = dir_opts.open(parent) {
-            let _ = dir_fd.sync_all();
-        }
-    }
+    let _ = dir_fd.sync_all();
     Ok(())
 }
 
@@ -211,6 +289,32 @@ mod tests {
         assert!(!parse_launch_override_enabled(
             "service x-vnd.Other-App {\n\tlaunch /boot/system/apps/RenkuDeskbar\n}\n"
         ));
+    }
+
+    #[test]
+    fn parser_handles_single_line_quotes_semicolons_braces_and_last_launch_wins() {
+        // Single-line block with semicolon
+        assert!(parse_launch_override_enabled(
+            "service x-vnd.Be-TSKB { launch /boot/system/apps/RenkuDeskbar; legacy }"
+        ));
+        // Attached brace and quoted path
+        assert!(parse_launch_override_enabled(
+            "service x-vnd.Be-TSKB{\n\tlaunch \"/boot/system/apps/RenkuDeskbar\"\n}"
+        ));
+        // Last launch directive wins (reverted back to classic Deskbar)
+        assert!(!parse_launch_override_enabled(
+            "service x-vnd.Be-TSKB {\n\tlaunch /boot/system/apps/RenkuDeskbar\n\tlaunch /system/Deskbar\n}"
+        ));
+        assert!(parse_launch_override_enabled(
+            "service x-vnd.Be-TSKB {\n\tlaunch /system/Deskbar\n\tlaunch /boot/system/apps/RenkuDeskbar\n}"
+        ));
+        // Closing brace before launch must not match outside block
+        assert!(!parse_launch_override_enabled(
+            "service x-vnd.Be-TSKB {\n\tlegacy\n} launch /boot/system/apps/RenkuDeskbar"
+        ));
+        // Root path / missing filename must be rejected on both enable and disable
+        assert!(set_boot_autostart(Path::new("/"), true).is_err());
+        assert!(set_boot_autostart(Path::new("/"), false).is_err());
     }
 
     #[test]

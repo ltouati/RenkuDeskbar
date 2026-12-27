@@ -491,31 +491,7 @@ impl DeskbarModel {
         }
 
         self.screen = bridge::query_screen();
-        let rect = compute_bar_rect_with_tray_height(
-            self.screen.bounds,
-            self.settings.position,
-            self.settings.expanded,
-            self.pinned_slots.len(),
-            self.running_apps.len(),
-            self.replicants.content_h,
-        );
-        if geom_changed
-            || (rect.x - self.bar_rect.x).abs() >= 1.0
-            || (rect.y - self.bar_rect.y).abs() >= 1.0
-            || (rect.w - self.bar_rect.w).abs() >= 1.0
-            || (rect.h - self.bar_rect.h).abs() >= 1.0
-        {
-            self.bar_rect = rect;
-            if let Some(bar_handle) = self.bar_handle {
-                self.platform.set_window_frame(
-                    bar_handle,
-                    rect.x,
-                    rect.y,
-                    rect.w.round() as u32,
-                    rect.h.round() as u32,
-                );
-            }
-        }
+        let _ = self.recompute_bar_frame();
         self.last_tray_config = None;
         self.sync_replicant_tray();
         cx.notify();

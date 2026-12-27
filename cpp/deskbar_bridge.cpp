@@ -1636,6 +1636,9 @@ public:
 					queue_ipc_command_locked(6, 0, 0);
 				}
 				gWatcherEvents.fetch_or(kEvIpc, std::memory_order_release);
+				BMessage reply(B_REPLY);
+				reply.AddInt32("error", B_OK);
+				send_reply_bounded(message, &reply);
 				return B_SKIP_MESSAGE;
 			}
 			case kMsgAddAddOn:
@@ -2393,20 +2396,38 @@ renku_db_ipc_poll_command(DbIpcCommandRaw* out)
 	return 0;
 }
 
+static bool
+is_renku_deskbar_app(const app_info& info)
+{
+	BPath path(&info.ref);
+	if (path.InitCheck() != B_OK || path.Path() == nullptr)
+		return false;
+	return std::strcmp(path.Path(), "/boot/system/apps/RenkuDeskbar") == 0
+		|| std::strcmp(path.Path(), "/boot/home/config/apps/RenkuDeskbar") == 0;
+}
+
 int32_t
 renku_db_notify_settings_changed(void)
 {
 	if (be_roster == nullptr)
 		return 0;
-	const char* targets[2] = {
-		"application/x-vnd.Be-TSKB",
-		"application/x-vnd.RenkuOS-Deskbar"
-	};
 	int32_t notified = 0;
-	for (int i = 0; i < 2; ++i) {
-		if (!be_roster->IsRunning(targets[i]))
-			continue;
-		BMessenger msgr(targets[i]);
+
+	app_info tskbInfo;
+	if (be_roster->GetAppInfo("application/x-vnd.Be-TSKB", &tskbInfo) == B_OK
+		&& is_renku_deskbar_app(tskbInfo)) {
+		BMessenger msgr(nullptr, tskbInfo.team);
+		if (msgr.IsValid()) {
+			BMessage msg(kMsgReloadSettings);
+			if (msgr.SendMessage(&msg, static_cast<BHandler*>(nullptr),
+				kIpcTimeout) == B_OK) {
+				++notified;
+			}
+		}
+	}
+
+	if (be_roster->IsRunning("application/x-vnd.RenkuOS-Deskbar")) {
+		BMessenger msgr("application/x-vnd.RenkuOS-Deskbar");
 		if (msgr.IsValid()) {
 			BMessage msg(kMsgReloadSettings);
 			if (msgr.SendMessage(&msg, static_cast<BHandler*>(nullptr),
@@ -2423,16 +2444,12 @@ renku_db_runtime_status(void)
 {
 	if (be_roster == nullptr)
 		return 0;
-	if (be_roster->IsRunning("application/x-vnd.RenkuOS-Deskbar"))
-		return 2;
 	app_info info;
 	if (be_roster->GetAppInfo("application/x-vnd.Be-TSKB", &info) == B_OK) {
-		if (info.ref.name != nullptr
-			&& std::strcmp(info.ref.name, "RenkuDeskbar") == 0) {
-			return 2;
-		}
-		return 1;
+		return is_renku_deskbar_app(info) ? 2 : 1;
 	}
+	if (be_roster->IsRunning("application/x-vnd.RenkuOS-Deskbar"))
+		return 2;
 	return 0;
 }
 
@@ -2441,10 +2458,12 @@ renku_db_switch_to_renku_deskbar(void)
 {
 	if (be_roster == nullptr)
 		return -1;
-	BEntry entry("/boot/system/apps/RenkuDeskbar", true);
+	BEntry entry("/boot/system/apps/RenkuDeskbar", false);
 	entry_ref ref;
-	if (entry.InitCheck() != B_OK || !entry.Exists() || entry.GetRef(&ref) != B_OK)
+	if (entry.InitCheck() != B_OK || !entry.Exists() || !entry.IsFile()
+		|| entry.GetRef(&ref) != B_OK) {
 		return -2;
+	}
 	const char* args[1] = {"--replace"};
 	status_t st = be_roster->Launch(&ref, 1, args);
 	return (st == B_OK || st == B_ALREADY_RUNNING) ? 0 : static_cast<int32_t>(st);

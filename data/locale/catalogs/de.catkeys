@@ -73,4 +73,7 @@ Classic Deskbar restored for next boot.	RenkuDeskbar		Klassische Deskbar für de
 Pinned apps restored to defaults.	RenkuDeskbar		Angeheftete Apps zurückgesetzt.
 Defaults restored.	RenkuDeskbar		Standardwerte wiederhergestellt.
 Switched to RenkuDeskbar.	RenkuDeskbar		Zu RenkuDeskbar gewechselt.
+Switching to RenkuDeskbar…	RenkuDeskbar		Wechsle zu RenkuDeskbar…
 Could not launch RenkuDeskbar.	RenkuDeskbar		RenkuDeskbar konnte nicht gestartet werden.
+Could not save settings.	RenkuDeskbar		Einstellungen konnten nicht gespeichert werden.
+Could not update boot setting.	RenkuDeskbar		Systemstart-Option konnte nicht geändert werden.
