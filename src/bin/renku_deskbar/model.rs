@@ -1135,23 +1135,56 @@ impl DeskbarModel {
         }
     }
 
-    pub fn launch_new_window(&mut self, path: &str, sig: &str, cx: &mut Context<Self>) {
-        let launched = if !path.is_empty() {
-            bridge::launch_path(path)
-        } else if !sig.is_empty() {
-            bridge::launch_signature(sig)
-        } else {
-            false
-        };
-        let bounced = launched && self.pinned_store.is_pinned(sig, path);
-        if bounced {
-            self.launch_bounces.trigger(sig, path);
+    /// Spawns `BRoster::Launch` off the UI thread while triggering the pinned
+    /// Dock icon bounce immediately so visual feedback begins within 1 frame.
+    fn spawn_async_app_launch(&mut self, path: &str, sig: &str, cx: &mut Context<Self>) {
+        if path.is_empty() && sig.is_empty() {
+            return;
         }
+        let bounce_gen = if self.pinned_store.is_pinned(sig, path) {
+            self.launch_bounces.trigger(sig, path)
+        } else {
+            0
+        };
         let _ = self.hover_ctrl.dismiss();
         self.hide_popover(cx);
-        if bounced {
+        if bounce_gen != 0 {
             cx.notify();
         }
+        let path_owned = path.to_string();
+        let sig_owned = sig.to_string();
+        let rollback_key = if bounce_gen != 0 {
+            Some((sig_owned.clone(), path_owned.clone()))
+        } else {
+            None
+        };
+        cx.spawn(async move |this, cx| {
+            let launched = cx
+                .background_executor()
+                .spawn(async move {
+                    if !path_owned.is_empty() && bridge::launch_path(&path_owned) {
+                        return true;
+                    }
+                    if !sig_owned.is_empty() && bridge::launch_signature(&sig_owned) {
+                        return true;
+                    }
+                    false
+                })
+                .await;
+            if !launched
+                && let Some((sig_rb, path_rb)) = rollback_key
+            {
+                let _ = this.update(cx, |st, cx| {
+                    st.launch_bounces.clear_if_gen(&sig_rb, &path_rb, bounce_gen);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn launch_new_window(&mut self, path: &str, sig: &str, cx: &mut Context<Self>) {
+        self.spawn_async_app_launch(path, sig, cx);
     }
 
     pub fn activate_or_launch_app(
@@ -1161,31 +1194,16 @@ impl DeskbarModel {
         team_ids: &[i32],
         cx: &mut Context<Self>,
     ) {
-        let mut handled = false;
         if !team_ids.is_empty() {
             let wins = bridge::list_team_windows(team_ids);
             if let Some(first) = wins.first() {
                 bridge::focus_window(first.token, first.workspaces);
-                handled = true;
+                let _ = self.hover_ctrl.dismiss();
+                self.hide_popover(cx);
+                return;
             }
         }
-        let mut launched = false;
-        if !handled && !path.is_empty() && bridge::launch_path(path) {
-            handled = true;
-            launched = true;
-        }
-        if !handled && !sig.is_empty() && bridge::launch_signature(sig) {
-            launched = true;
-        }
-        let bounced = launched && self.pinned_store.is_pinned(sig, path);
-        if bounced {
-            self.launch_bounces.trigger(sig, path);
-        }
-        let _ = self.hover_ctrl.dismiss();
-        self.hide_popover(cx);
-        if bounced {
-            cx.notify();
-        }
+        self.spawn_async_app_launch(path, sig, cx);
     }
 
     /// Smart left-click behavior for Deskbar app icons:

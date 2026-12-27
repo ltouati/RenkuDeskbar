@@ -136,6 +136,25 @@ impl LaunchBounceTracker {
         self.order.retain(|k| live_keys.contains(k));
     }
 
+    /// Clears a bounce entry only if its stored generation still matches
+    /// `expected_gen` (used when an async background launch fails without
+    /// clobbering a newer user click).
+    pub fn clear_if_gen(&mut self, signature: &str, path: &str, expected_gen: u64) {
+        if expected_gen == 0 {
+            return;
+        }
+        let key = app_anim_key(signature, path);
+        if key.is_empty() {
+            return;
+        }
+        if self.gens.get(&key).copied() == Some(expected_gen) {
+            self.gens.remove(&key);
+            if let Some(pos) = self.order.iter().position(|k| k == &key) {
+                self.order.remove(pos);
+            }
+        }
+    }
+
     /// Returns the current launch-bounce generation (`0` if never launched).
     pub fn generation_for(&self, signature: &str, path: &str) -> u64 {
         let key = app_anim_key(signature, path);
@@ -346,5 +365,27 @@ mod tests {
     fn transparent_matching_preserves_rgb_and_zeroes_alpha() {
         assert_eq!(transparent_matching(0x3366_9829), 0x3366_9800);
         assert_eq!(transparent_matching(0xFFFF_FF2E), 0xFFFF_FF00);
+    }
+
+    #[test]
+    fn launch_bounce_tracker_clear_only_clears_matching_generation() {
+        let mut tracker = LaunchBounceTracker::new();
+        let g1 = tracker.trigger("application/x-vnd.Be-TRAK", "/boot/system/Tracker");
+        assert_eq!(g1, 1);
+        // Stale clear from an older generation does not wipe a newer re-click bounce
+        let g2 = tracker.trigger("application/x-vnd.Be-TRAK", "/boot/system/Tracker");
+        assert_eq!(g2, 2);
+        tracker.clear_if_gen("application/x-vnd.Be-TRAK", "/boot/system/Tracker", g1);
+        assert_eq!(
+            tracker.generation_for("application/x-vnd.Be-TRAK", "/boot/system/Tracker"),
+            2
+        );
+        // Matching generation clears cleanly
+        tracker.clear_if_gen("application/x-vnd.Be-TRAK", "/boot/system/Tracker", g2);
+        assert_eq!(
+            tracker.generation_for("application/x-vnd.Be-TRAK", "/boot/system/Tracker"),
+            0
+        );
+        assert!(tracker.is_empty());
     }
 }

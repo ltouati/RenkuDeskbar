@@ -2571,8 +2571,12 @@ renku_db_launch_path(const char* path)
 		return 0;
 	}
 	if (st != B_OK) {
+		char errBuf[96] = {};
+		const char* errStr = (strerror_r(st, errBuf, sizeof(errBuf)) == 0)
+			? errBuf
+			: "unknown error";
 		std::fprintf(stderr, "[RenkuDeskbar] launch_path(%s) failed: %s (0x%x)\n",
-			path, strerror(st), static_cast<unsigned>(st));
+			path, errStr, static_cast<unsigned>(st));
 		return static_cast<int32_t>(st);
 	}
 	return 0;
@@ -2591,8 +2595,12 @@ renku_db_launch_signature(const char* sig)
 		return 0;
 	}
 	if (st != B_OK) {
+		char errBuf[96] = {};
+		const char* errStr = (strerror_r(st, errBuf, sizeof(errBuf)) == 0)
+			? errBuf
+			: "unknown error";
 		std::fprintf(stderr, "[RenkuDeskbar] launch_signature(%s) failed: %s (0x%x)\n",
-			sig, strerror(st), static_cast<unsigned>(st));
+			sig, errStr, static_cast<unsigned>(st));
 		return static_cast<int32_t>(st);
 	}
 	return 0;
