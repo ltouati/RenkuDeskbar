@@ -14,6 +14,71 @@ use std::path::{Path, PathBuf};
 /// Maximum number of pinned applications permitted in `PinnedStore`.
 pub const MAX_PINNED_APPS: usize = 64;
 const MAX_PINNED_JSON_BYTES: usize = 256 * 1024;
+const MAX_PINNED_PATH_BYTES: usize = 1024;
+const MAX_PINNED_SIG_BYTES: usize = 256;
+const MAX_PINNED_NAME_CHARS: usize = 128;
+
+fn is_bidi_or_control(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
+fn sanitize_pinned_app(app: PinnedApp) -> Option<PinnedApp> {
+    let path = app.path.trim();
+    let signature = app.signature.trim();
+    if path.is_empty() && signature.is_empty() {
+        return None;
+    }
+    if !path.is_empty()
+        && (path.len() > MAX_PINNED_PATH_BYTES
+            || !path.starts_with('/')
+            || path.chars().any(is_bidi_or_control)
+            || Path::new(path)
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir)))
+    {
+        return None;
+    }
+    if !signature.is_empty()
+        && (signature.len() > MAX_PINNED_SIG_BYTES || signature.chars().any(is_bidi_or_control))
+    {
+        return None;
+    }
+    let clean_name: String = app
+        .display_name
+        .chars()
+        .filter(|c| !is_bidi_or_control(*c))
+        .take(MAX_PINNED_NAME_CHARS)
+        .collect::<String>()
+        .trim()
+        .to_string();
+    let display_name = if clean_name.is_empty() {
+        Path::new(path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| {
+                n.chars()
+                    .filter(|c| !is_bidi_or_control(*c))
+                    .take(MAX_PINNED_NAME_CHARS)
+                    .collect::<String>()
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "App".to_string())
+    } else {
+        clean_name
+    };
+    Some(PinnedApp {
+        signature: signature.to_string(),
+        path: path.to_string(),
+        display_name,
+    })
+}
 
 /// System/shell signatures excluded from the user-facing running apps list
 /// (matches Deskbar's own team filtering plus RenkuOS shell overlays).
@@ -168,6 +233,7 @@ impl PinnedStore {
     pub fn load_or_default(path: &Path) -> Self {
         if let Ok(raw) = read_bounded_file_nofollow(path, MAX_PINNED_JSON_BYTES)
             && let Ok(parsed) = serde_json::from_str::<PinnedFile>(&raw)
+            && parsed.version == 1
         {
             return Self::from_apps(parsed.apps);
         }
@@ -195,19 +261,19 @@ impl PinnedStore {
         self.apps.iter().position(|a| a.matches_team(signature, path))
     }
 
-    /// Appends `app` if not already pinned and below `MAX_PINNED_APPS`.
+    /// Appends `app` if valid, not already pinned, and below `MAX_PINNED_APPS`.
     /// Returns `true` when newly added.
     pub fn pin(&mut self, app: PinnedApp) -> bool {
         if self.apps.len() >= MAX_PINNED_APPS {
             return false;
         }
-        if app.path.trim().is_empty() && app.signature.trim().is_empty() {
+        let Some(clean) = sanitize_pinned_app(app) else {
+            return false;
+        };
+        if self.is_pinned(&clean.signature, &clean.path) {
             return false;
         }
-        if self.is_pinned(&app.signature, &app.path) {
-            return false;
-        }
-        self.apps.push(app);
+        self.apps.push(clean);
         true
     }
 
@@ -233,7 +299,8 @@ impl PinnedStore {
         let Some(idx) = self.apps.iter().position(|a| a.matches_team(signature, path)) else {
             return false;
         };
-        let target = (idx as isize + delta).clamp(0, self.apps.len().saturating_sub(1) as isize) as usize;
+        let max_idx = self.apps.len().saturating_sub(1) as isize;
+        let target = (idx as isize).saturating_add(delta).clamp(0, max_idx) as usize;
         self.move_index(idx, target)
     }
 }
@@ -463,5 +530,48 @@ mod tests {
         let (slots, _) = merge_pinned_and_running(&dup_store, &teams);
         assert!(slots[0].running);
         assert!(!slots[1].running, "a team must never be claimed by two pinned slots");
+    }
+
+    #[test]
+    fn rejects_invalid_pinned_json_version_paths_bidi_and_extreme_shift_deltas() {
+        let dir = std::env::temp_dir().join(format!("renku_deskbar_pin_sec_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pinned.json");
+
+        // Unsupported version falls back cleanly to default pins
+        std::fs::write(&path, r#"{"version": 99, "apps": []}"#).unwrap();
+        let loaded = PinnedStore::load_or_default(&path);
+        assert!(!loaded.apps().is_empty());
+
+        let mut store = PinnedStore::default();
+        // Relative or parent-traversal path must be rejected
+        assert!(!store.pin(PinnedApp {
+            signature: String::new(),
+            path: "relative/bin".into(),
+            display_name: "Bad".into(),
+        }));
+        assert!(!store.pin(PinnedApp {
+            signature: String::new(),
+            path: "/boot/system/../../etc/passwd".into(),
+            display_name: "Bad".into(),
+        }));
+        // BiDi override & control chars stripped from display name; length capped
+        assert!(store.pin(PinnedApp {
+            signature: "application/x-vnd.Test-Clean".into(),
+            path: "/boot/system/apps/Clean".into(),
+            display_name: format!("Clean\u{202E}App\n{}", "x".repeat(200)),
+        }));
+        let clean = &store.apps()[0];
+        assert!(!clean.display_name.contains('\u{202E}'));
+        assert!(!clean.display_name.contains('\n'));
+        assert!(clean.display_name.chars().count() <= MAX_PINNED_NAME_CHARS);
+
+        // Extreme shift deltas never overflow
+        assert!(store.pin(sample_app("application/x-vnd.Test-2", "App2")));
+        assert!(store.shift_app("application/x-vnd.Test-Clean", "", isize::MAX));
+        assert!(store.shift_app("application/x-vnd.Test-Clean", "", isize::MIN));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

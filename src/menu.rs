@@ -13,8 +13,12 @@ use std::path::PathBuf;
 
 /// Maximum folder nesting depth scanned in Deskbar menu trees.
 const MAX_MENU_DEPTH: usize = 6;
-/// Global cap on total menu entries scanned to bound UI-thread filesystem work.
+/// Global cap on total accepted menu entries scanned to bound UI-thread memory.
 const MAX_MENU_ENTRIES: usize = 2000;
+/// Global cap on total filesystem directory entries inspected (including hidden
+/// files, broken symlinks, and non-executables) so huge noisy directories cannot
+/// stall the UI thread.
+const MAX_INSPECTED_ENTRIES: usize = 8192;
 
 /// Duration of the horizontal folder drill-down slide transition (seconds).
 pub const MENU_SLIDE_DURATION_SECS: f32 = 0.18;
@@ -181,24 +185,26 @@ fn scan_level(
     depth: usize,
     visited: &mut HashSet<PathBuf>,
     budget: &mut usize,
+    inspect_budget: &mut usize,
 ) -> Vec<MenuAppEntry> {
-    if *budget == 0 {
+    if *budget == 0 || *inspect_budget == 0 {
         return Vec::new();
     }
     let mut folders: BTreeMap<String, (String, PathBuf, Vec<PathBuf>)> = BTreeMap::new();
     let mut apps: BTreeMap<String, MenuAppEntry> = BTreeMap::new();
 
     for dir in menu_dirs {
-        if *budget == 0 {
+        if *budget == 0 || *inspect_budget == 0 {
             break;
         }
         let Ok(entries) = fs::read_dir(dir) else {
             continue;
         };
         for entry in entries.flatten() {
-            if *budget == 0 {
+            if *budget == 0 || *inspect_budget == 0 {
                 break;
             }
+            *inspect_budget -= 1;
             let path = entry.path();
             let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_string) else {
                 continue;
@@ -259,16 +265,17 @@ fn scan_level(
     // executables so internal app bundle folders like `Pe/` and non-executable
     // data files are never exposed in the menu.
     for dir in flat_fallback_dirs {
-        if *budget == 0 {
+        if *budget == 0 || *inspect_budget == 0 {
             break;
         }
         let Ok(entries) = fs::read_dir(dir) else {
             continue;
         };
         for entry in entries.flatten() {
-            if *budget == 0 {
+            if *budget == 0 || *inspect_budget == 0 {
                 break;
             }
+            *inspect_budget -= 1;
             let path = entry.path();
             let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_string) else {
                 continue;
@@ -313,10 +320,18 @@ fn scan_level(
                 child_dirs.push(sd);
             }
         }
-        let children = if child_dirs.is_empty() || *budget == 0 {
+        let children = if child_dirs.is_empty() || *budget == 0 || *inspect_budget == 0 {
             Vec::new()
         } else {
-            scan_level(&child_dirs, &[], is_preference, depth + 1, visited, budget)
+            scan_level(
+                &child_dirs,
+                &[],
+                is_preference,
+                depth + 1,
+                visited,
+                budget,
+                inspect_budget,
+            )
         };
         result.push(MenuAppEntry {
             name,
@@ -345,6 +360,7 @@ pub fn scan_menu_tree(
         }
     }
     let mut budget = MAX_MENU_ENTRIES;
+    let mut inspect_budget = MAX_INSPECTED_ENTRIES;
     scan_level(
         menu_dirs,
         flat_fallback_dirs,
@@ -352,6 +368,7 @@ pub fn scan_menu_tree(
         0,
         &mut visited,
         &mut budget,
+        &mut inspect_budget,
     )
 }
 

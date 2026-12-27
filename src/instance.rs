@@ -8,9 +8,33 @@
 #![forbid(unsafe_code)]
 
 use renku_kit::{create_private_dir_all, user_home_dir};
+use std::fmt;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::PathBuf;
+
+/// Typed error returned by [`acquire_instance`] so callers can cleanly exit on
+/// a live peer instance (`AlreadyRunning`) while failing closed on security or
+/// filesystem errors (`InvalidPath` / `Io`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AcquireError {
+    AlreadyRunning(PathBuf),
+    InvalidPath(String),
+    Io(String),
+}
+
+impl fmt::Display for AcquireError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AlreadyRunning(p) => {
+                write!(f, "another RenkuDeskbar instance already holds {}", p.display())
+            }
+            Self::InvalidPath(msg) | Self::Io(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for AcquireError {}
 
 pub fn pid_file_path(preview_mode: bool) -> PathBuf {
     let name = if preview_mode {
@@ -31,11 +55,12 @@ pub struct InstanceGuard {
 /// non-regular files) and records the current PID while the guard is held.
 /// The kernel releases the lock automatically when `InstanceGuard` drops,
 /// avoiding inode-unlink races between concurrent launches.
-pub fn acquire_instance(path: PathBuf) -> Result<InstanceGuard, String> {
+pub fn acquire_instance(path: PathBuf) -> Result<InstanceGuard, AcquireError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        create_private_dir_all(parent).map_err(|e| format!("create lock dir failed: {e}"))?;
+        create_private_dir_all(parent)
+            .map_err(|e| AcquireError::Io(format!("create lock dir failed: {e}")))?;
     }
 
     let mut opts = OpenOptions::new();
@@ -45,37 +70,44 @@ pub fn acquire_instance(path: PathBuf) -> Result<InstanceGuard, String> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
-    let mut file = opts
-        .open(&path)
-        .map_err(|e| format!("open lock file failed: {e}"))?;
+    let mut file = opts.open(&path).map_err(|e| {
+        #[cfg(unix)]
+        if e.raw_os_error() == Some(libc::ELOOP) {
+            return AcquireError::InvalidPath(format!(
+                "refusing symlink lock file {}",
+                path.display()
+            ));
+        }
+        AcquireError::Io(format!("open lock file failed: {e}"))
+    })?;
 
     let meta = file
         .metadata()
-        .map_err(|e| format!("stat lock file failed: {e}"))?;
+        .map_err(|e| AcquireError::Io(format!("stat lock file failed: {e}")))?;
     if !meta.is_file() {
-        return Err(format!("refusing non-regular lock file {}", path.display()));
+        return Err(AcquireError::InvalidPath(format!(
+            "refusing non-regular lock file {}",
+            path.display()
+        )));
     }
 
     match file.try_lock() {
         Ok(()) => {}
         Err(TryLockError::WouldBlock) => {
-            return Err(format!(
-                "another RenkuDeskbar instance already holds {}",
-                path.display()
-            ));
+            return Err(AcquireError::AlreadyRunning(path));
         }
         Err(TryLockError::Error(e)) => {
-            return Err(format!("lock file failed: {e}"));
+            return Err(AcquireError::Io(format!("lock file failed: {e}")));
         }
     }
 
     let pid_text = format!("{}\n", std::process::id());
     file.set_len(0)
-        .map_err(|e| format!("truncate lock file failed: {e}"))?;
+        .map_err(|e| AcquireError::Io(format!("truncate lock file failed: {e}")))?;
     file.seek(SeekFrom::Start(0))
-        .map_err(|e| format!("seek lock file failed: {e}"))?;
+        .map_err(|e| AcquireError::Io(format!("seek lock file failed: {e}")))?;
     file.write_all(pid_text.as_bytes())
-        .map_err(|e| format!("write PID failed: {e}"))?;
+        .map_err(|e| AcquireError::Io(format!("write PID failed: {e}")))?;
     let _ = file.sync_all();
 
     Ok(InstanceGuard { _file: file })
@@ -96,10 +128,13 @@ mod tests {
         {
             let _guard = acquire_instance(pid_path.clone()).unwrap();
             assert!(pid_path.exists());
-            // Concurrent lock attempt while held must fail (DB-H5 flock exclusivity)
+            // Concurrent lock attempt while held must fail with AlreadyRunning
             assert!(
-                acquire_instance(pid_path.clone()).is_err(),
-                "second acquire while lock is held must fail"
+                matches!(
+                    acquire_instance(pid_path.clone()),
+                    Err(AcquireError::AlreadyRunning(_))
+                ),
+                "second acquire while lock is held must fail with AlreadyRunning"
             );
         }
         // After dropping the first guard, a new instance can acquire cleanly
@@ -112,7 +147,10 @@ mod tests {
             let target = dir.join("victim");
             fs::write(&target, b"keep").unwrap();
             std::os::unix::fs::symlink(&target, &symlink_lock).unwrap();
-            assert!(acquire_instance(symlink_lock).is_err());
+            assert!(matches!(
+                acquire_instance(symlink_lock),
+                Err(AcquireError::InvalidPath(_))
+            ));
             assert_eq!(fs::read(&target).unwrap(), b"keep");
         }
         let _ = fs::remove_dir_all(&dir);

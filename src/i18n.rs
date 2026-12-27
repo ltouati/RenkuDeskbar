@@ -6,9 +6,9 @@
 
 #![forbid(unsafe_code)]
 
-use renku_kit::{read_bounded_file_nofollow, safe_locale_code};
+use renku_kit::{read_bounded_file_nofollow, safe_locale_code, user_home_dir};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::PathBuf;
 
 const MAX_CATKEYS_BYTES: usize = 64 * 1024;
 
@@ -37,25 +37,6 @@ impl Catalog {
 
     pub fn for_locale(locale: &str) -> Self {
         let lang = normalize_lang(locale);
-        let disk_paths = [
-            format!(
-                "/boot/system/data/locale/catalogs/application/x-vnd.RenkuOS-Deskbar/{lang}.catkeys"
-            ),
-            format!(
-                "/boot/home/config/data/locale/catalogs/application/x-vnd.RenkuOS-Deskbar/{lang}.catkeys"
-            ),
-        ];
-        for p in &disk_paths {
-            if let Ok(raw) = read_bounded_file_nofollow(Path::new(p), MAX_CATKEYS_BYTES) {
-                let parsed = parse_catkeys(&raw);
-                if !parsed.is_empty() {
-                    return Self {
-                        lang,
-                        entries: parsed,
-                    };
-                }
-            }
-        }
         let embedded = match lang.as_str() {
             "fr" => EMBED_FR,
             "de" => EMBED_DE,
@@ -63,10 +44,25 @@ impl Catalog {
             "ja" => EMBED_JA,
             _ => EMBED_EN,
         };
-        Self {
-            lang,
-            entries: parse_catkeys(embedded),
+        let mut entries = parse_catkeys(embedded);
+
+        let home = user_home_dir("/boot/home");
+        let disk_paths = [
+            PathBuf::from(format!(
+                "/boot/system/data/locale/catalogs/application/x-vnd.RenkuOS-Deskbar/{lang}.catkeys"
+            )),
+            home.join(format!(
+                "config/data/locale/catalogs/application/x-vnd.RenkuOS-Deskbar/{lang}.catkeys"
+            )),
+        ];
+        // Overlay disk `.catkeys` onto embedded fallback so partial user
+        // catalogs never drop built-in localized labels.
+        for p in &disk_paths {
+            if let Ok(raw) = read_bounded_file_nofollow(p, MAX_CATKEYS_BYTES) {
+                entries.extend(parse_catkeys(&raw));
+            }
         }
+        Self { lang, entries }
     }
 
     pub fn lang(&self) -> &str {
@@ -85,12 +81,13 @@ impl Catalog {
             "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
         ];
         let month_clamped = month_1_12.clamp(1, 12);
+        let day_clamped = day.clamp(1, 31);
         let wd = self.tr(wd_keys[(weekday_sun0 as usize) % 7]);
         let mo = self.tr(mo_keys[(month_clamped - 1) as usize]);
         if self.lang == "ja" {
-            format!("{month_clamped}/{day}({wd})")
+            format!("{month_clamped}/{day_clamped}({wd})")
         } else {
-            format!("{wd} {day} {mo}")
+            format!("{wd} {day_clamped} {mo}")
         }
     }
 }
@@ -146,6 +143,8 @@ mod tests {
         // L-3: out-of-range months must clamp to 1..=12 in Japanese format
         assert_eq!(Catalog::for_locale("ja").format_short_date(6, 26, 0), "1/26(土)");
         assert_eq!(Catalog::for_locale("ja").format_short_date(6, 26, 99), "12/26(土)");
+        assert_eq!(Catalog::for_locale("en").format_short_date(6, 0, 12), "Sat 1 Dec");
+        assert_eq!(Catalog::for_locale("en").format_short_date(6, 99, 12), "Sat 31 Dec");
         // SH-H4/M-8: locale path traversal must safely normalize to "en"
         assert_eq!(Catalog::for_locale("../../etc/passwd").lang(), "en");
     }

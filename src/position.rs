@@ -233,6 +233,10 @@ pub fn compute_bar_rect(
 
 /// Computes the Deskbar screen rectangle while accounting for the live height
 /// of the multi-row native replicant tray in vertical positions.
+fn finite_or(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() { v } else { fallback }
+}
+
 pub fn compute_bar_rect_with_tray_height(
     screen: ScreenRect,
     position: DeskbarPosition,
@@ -241,13 +245,16 @@ pub fn compute_bar_rect_with_tray_height(
     running_count: usize,
     vertical_tray_content_h: f32,
 ) -> ScreenRect {
-    let sw = screen.w.max(640.0);
-    let sh = screen.h.max(400.0);
+    let sx = finite_or(screen.x, 0.0);
+    let sy = finite_or(screen.y, 0.0);
+    let sw = finite_or(screen.w, 1280.0).max(640.0);
+    let sh = finite_or(screen.h, 800.0).max(400.0);
+    let tray_h = finite_or(vertical_tray_content_h, 0.0).clamp(0.0, sh);
     match position {
-        DeskbarPosition::Top => ScreenRect::new(screen.x, screen.y, sw, HORIZONTAL_BAR_HEIGHT),
+        DeskbarPosition::Top => ScreenRect::new(sx, sy, sw, HORIZONTAL_BAR_HEIGHT),
         DeskbarPosition::Bottom => ScreenRect::new(
-            screen.x,
-            screen.y + (sh - HORIZONTAL_BAR_HEIGHT).max(0.0),
+            sx,
+            sy + (sh - HORIZONTAL_BAR_HEIGHT).max(0.0),
             sw,
             HORIZONTAL_BAR_HEIGHT,
         ),
@@ -256,7 +263,7 @@ pub fn compute_bar_rect_with_tray_height(
         | DeskbarPosition::LeftBottom
         | DeskbarPosition::RightBottom => {
             let w = VERTICAL_BAR_WIDTH.min(sw * 0.35);
-            let status_h = crate::replicants::vertical_status_tray_height(vertical_tray_content_h);
+            let status_h = crate::replicants::vertical_status_tray_height(tray_h);
             let h = if expanded {
                 // Snug fit: header (40) + status tray (clock + replicants) + pinned grid + optional running rows
                 let pin_rows = pinned_count.div_ceil(4).max(1) as f32;
@@ -275,14 +282,14 @@ pub fn compute_bar_rect_with_tray_height(
                 desired.clamp(140.0, sh)
             };
             let x = if position.is_left() {
-                screen.x
+                sx
             } else {
-                screen.x + (sw - w).max(0.0)
+                sx + (sw - w).max(0.0)
             };
             let y = if position.is_top() {
-                screen.y
+                sy
             } else {
-                screen.y + (sh - h).max(0.0)
+                sy + (sh - h).max(0.0)
             };
             ScreenRect::new(x, y, w, h)
         }
@@ -302,38 +309,42 @@ pub fn compute_popover_rect(
     popover_w: f32,
     popover_h: f32,
 ) -> ScreenRect {
-    let pw = popover_w.clamp(120.0, (screen.w - SCREEN_MARGIN * 2.0).max(120.0));
-    let ph = popover_h.clamp(60.0, (screen.h - SCREEN_MARGIN * 2.0).max(60.0));
+    let sx = finite_or(screen.x, 0.0);
+    let sy = finite_or(screen.y, 0.0);
+    let sw = finite_or(screen.w, 1280.0).max(320.0);
+    let sh = finite_or(screen.h, 800.0).max(240.0);
+    let pw = finite_or(popover_w, 240.0).clamp(120.0, (sw - SCREEN_MARGIN * 2.0).max(120.0));
+    let ph = finite_or(popover_h, 160.0).clamp(60.0, (sh - SCREEN_MARGIN * 2.0).max(60.0));
     let anchor_screen = ScreenRect::new(
-        bar_rect.x + anchor_local.x,
-        bar_rect.y + anchor_local.y,
-        anchor_local.w,
-        anchor_local.h,
+        finite_or(bar_rect.x, sx) + finite_or(anchor_local.x, 0.0),
+        finite_or(bar_rect.y, sy) + finite_or(anchor_local.y, 0.0),
+        finite_or(anchor_local.w, 32.0).max(0.0),
+        finite_or(anchor_local.h, 32.0).max(0.0),
     );
 
     let (raw_x, raw_y) = match position {
         DeskbarPosition::Bottom => (
             anchor_screen.center_x() - pw * 0.5,
-            bar_rect.y - POPOVER_GAP - ph,
+            finite_or(bar_rect.y, sy) - POPOVER_GAP - ph,
         ),
         DeskbarPosition::Top => (
             anchor_screen.center_x() - pw * 0.5,
-            bar_rect.bottom() + POPOVER_GAP,
+            finite_or(bar_rect.bottom(), sy + HORIZONTAL_BAR_HEIGHT) + POPOVER_GAP,
         ),
         DeskbarPosition::LeftTop | DeskbarPosition::LeftBottom => (
-            bar_rect.right() + POPOVER_GAP,
+            finite_or(bar_rect.right(), sx + VERTICAL_BAR_WIDTH) + POPOVER_GAP,
             anchor_screen.center_y() - ph * 0.5,
         ),
         DeskbarPosition::RightTop | DeskbarPosition::RightBottom => (
-            bar_rect.x - POPOVER_GAP - pw,
+            finite_or(bar_rect.x, sx + sw - VERTICAL_BAR_WIDTH) - POPOVER_GAP - pw,
             anchor_screen.center_y() - ph * 0.5,
         ),
     };
 
-    let min_x = screen.x + SCREEN_MARGIN;
-    let max_x = (screen.right() - SCREEN_MARGIN - pw).max(min_x);
-    let min_y = screen.y + SCREEN_MARGIN;
-    let max_y = (screen.bottom() - SCREEN_MARGIN - ph).max(min_y);
+    let min_x = sx + SCREEN_MARGIN;
+    let max_x = (sx + sw - SCREEN_MARGIN - pw).max(min_x);
+    let min_y = sy + SCREEN_MARGIN;
+    let max_y = (sy + sh - SCREEN_MARGIN - ph).max(min_y);
 
     ScreenRect::new(
         raw_x.clamp(min_x, max_x),

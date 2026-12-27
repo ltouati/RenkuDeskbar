@@ -148,6 +148,20 @@ mod sys {
         pub active_window_title: [c_char; 256],
     }
 
+    impl Default for DbTeamRaw {
+        fn default() -> Self {
+            Self {
+                team_id: 0,
+                window_count: 0,
+                is_active: 0,
+                signature: [0; 160],
+                path: [0; 512],
+                name: [0; 128],
+                active_window_title: [0; 256],
+            }
+        }
+    }
+
     #[repr(C)]
     #[derive(Clone, Copy)]
     pub struct DbWindowRaw {
@@ -161,6 +175,21 @@ mod sys {
         pub title: [c_char; 256],
     }
 
+    impl Default for DbWindowRaw {
+        fn default() -> Self {
+            Self {
+                token: 0,
+                team: 0,
+                workspaces: 0,
+                is_active: 0,
+                is_minimized: 0,
+                frame_w: 0.0,
+                frame_h: 0.0,
+                title: [0; 256],
+            }
+        }
+    }
+
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
     pub struct DbIpcCommandRaw {
@@ -168,6 +197,19 @@ mod sys {
         pub value: i32,
         pub flag: u8,
     }
+
+    const _: () = {
+        assert!(std::mem::size_of::<DbTeamRaw>() == 1068);
+        assert!(std::mem::offset_of!(DbTeamRaw, signature) == 9);
+        assert!(std::mem::offset_of!(DbTeamRaw, path) == 169);
+        assert!(std::mem::offset_of!(DbTeamRaw, name) == 681);
+        assert!(std::mem::offset_of!(DbTeamRaw, active_window_title) == 809);
+        assert!(std::mem::size_of::<DbWindowRaw>() == 280);
+        assert!(std::mem::offset_of!(DbWindowRaw, frame_w) == 16);
+        assert!(std::mem::offset_of!(DbWindowRaw, title) == 24);
+        assert!(std::mem::size_of::<DbIpcCommandRaw>() == 12);
+        assert!(std::mem::offset_of!(DbIpcCommandRaw, flag) == 8);
+    };
 
     unsafe extern "C" {
         pub fn renku_db_query_screen(
@@ -275,11 +317,22 @@ pub fn query_screen() -> ScreenInfo {
     {
         let (mut w, mut h) = (1280.0f32, 800.0f32);
         let (mut r, mut g, mut b) = (0x33u8, 0x66u8, 0x98u8);
+        // SAFETY: All 5 out-pointers reference initialized stack locals for the call.
         unsafe {
             sys::renku_db_query_screen(&mut w, &mut h, &mut r, &mut g, &mut b);
         }
+        let safe_w = if w.is_finite() {
+            w.clamp(640.0, 16_384.0)
+        } else {
+            1280.0
+        };
+        let safe_h = if h.is_finite() {
+            h.clamp(400.0, 16_384.0)
+        } else {
+            800.0
+        };
         ScreenInfo {
-            bounds: ScreenRect::new(0.0, 0.0, w.max(640.0), h.max(400.0)),
+            bounds: ScreenRect::new(0.0, 0.0, safe_w, safe_h),
             desktop_bg_rgb: ((r as u32) << 16) | ((g as u32) << 8) | (b as u32),
         }
     }
@@ -294,6 +347,7 @@ pub fn query_screen() -> ScreenInfo {
 
 pub fn is_legacy_deskbar_running() -> bool {
     #[cfg(target_os = "haiku")]
+    // SAFETY: Stateless C++ query returning an integer boolean.
     unsafe {
         sys::renku_db_legacy_deskbar_running() != 0
     }
@@ -315,6 +369,7 @@ pub fn stop_existing_deskbar() -> bool {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status();
+        // SAFETY: Called single-threaded during startup before BApplication init.
         unsafe { sys::renku_db_stop_existing_deskbar() == 0 }
     }
     #[cfg(not(target_os = "haiku"))]
@@ -325,6 +380,7 @@ pub fn stop_existing_deskbar() -> bool {
 
 pub fn keep_window_previews(keep: bool) {
     #[cfg(target_os = "haiku")]
+    // SAFETY: Passes a scalar u8 flag to C++ app_server hint helper.
     unsafe {
         let _ = sys::renku_db_keep_previews(u8::from(keep));
     }
@@ -335,12 +391,14 @@ pub fn keep_window_previews(keep: bool) {
 pub fn list_running_teams() -> Vec<RunningTeam> {
     #[cfg(target_os = "haiku")]
     {
-        let mut raw = vec![unsafe { std::mem::zeroed::<sys::DbTeamRaw>() }; 128];
+        let mut raw = vec![sys::DbTeamRaw::default(); 128];
+        // SAFETY: `raw` is a contiguous initialized buffer of `raw.len()` `DbTeamRaw` structs
+        // whose layout is verified by compile-time `size_of`/`offset_of!` + C++ `static_assert`.
         let n = unsafe { sys::renku_db_list_teams(raw.as_mut_ptr(), raw.len() as i32) };
         if n <= 0 {
             return Vec::new();
         }
-        raw.truncate(n as usize);
+        raw.truncate((n as usize).min(raw.len()));
         raw.into_iter()
             .map(|r| RunningTeam {
                 team_id: r.team_id,
@@ -366,7 +424,9 @@ pub fn list_team_windows(team_ids: &[i32]) -> Vec<TeamWindowInfo> {
     #[cfg(target_os = "haiku")]
     {
         let team_len = i32::try_from(team_ids.len()).unwrap_or(i32::MAX);
-        let mut raw = vec![unsafe { std::mem::zeroed::<sys::DbWindowRaw>() }; 32];
+        let mut raw = vec![sys::DbWindowRaw::default(); 32];
+        // SAFETY: `team_ids` has `team_len` valid `i32`s and `raw` has `raw.len()`
+        // initialized `DbWindowRaw` slots verified against C++ `static_assert`.
         let n = unsafe {
             sys::renku_db_list_team_windows(
                 team_ids.as_ptr(),
@@ -378,7 +438,7 @@ pub fn list_team_windows(team_ids: &[i32]) -> Vec<TeamWindowInfo> {
         if n <= 0 {
             return Vec::new();
         }
-        raw.truncate(n as usize);
+        raw.truncate((n as usize).min(raw.len()));
         raw.into_iter()
             .map(|r| TeamWindowInfo {
                 token: r.token,
@@ -386,8 +446,8 @@ pub fn list_team_windows(team_ids: &[i32]) -> Vec<TeamWindowInfo> {
                 workspaces: r.workspaces,
                 is_active: r.is_active != 0,
                 is_minimized: r.is_minimized != 0,
-                frame_w: r.frame_w,
-                frame_h: r.frame_h,
+                frame_w: if r.frame_w.is_finite() { r.frame_w.max(0.0) } else { 0.0 },
+                frame_h: if r.frame_h.is_finite() { r.frame_h.max(0.0) } else { 0.0 },
                 title: sys::c_buf_to_string(&r.title),
             })
             .collect()
@@ -430,6 +490,7 @@ pub fn capture_window_preview(token: i32, max_w: u32, max_h: u32) -> Option<Capt
         let cap_i32 = i32::try_from(cap).ok()?;
         let mut bgra = vec![0u8; cap];
         let (mut out_w, mut out_h) = (0i32, 0i32);
+        // SAFETY: `bgra` holds `cap_i32` writable bytes and `out_w`/`out_h` are stack locals.
         let rc = unsafe {
             sys::renku_db_capture_window_preview(
                 token,
@@ -461,6 +522,7 @@ pub fn capture_window_preview(token: i32, max_w: u32, max_h: u32) -> Option<Capt
 
 pub fn focus_window(token: i32, workspaces: u32) {
     #[cfg(target_os = "haiku")]
+    // SAFETY: Scalar window token and workspace bitmask forwarded to C++ helper.
     unsafe {
         let _ = sys::renku_db_focus_window(token, workspaces);
     }
@@ -470,6 +532,7 @@ pub fn focus_window(token: i32, workspaces: u32) {
 
 pub fn close_window(token: i32) {
     #[cfg(target_os = "haiku")]
+    // SAFETY: Scalar window token forwarded to C++ helper.
     unsafe {
         let _ = sys::renku_db_close_window(token);
     }
@@ -479,6 +542,7 @@ pub fn close_window(token: i32) {
 
 pub fn quit_team(team_id: i32) {
     #[cfg(target_os = "haiku")]
+    // SAFETY: Scalar Haiku team_id forwarded to C++ helper.
     unsafe {
         let _ = sys::renku_db_quit_team(team_id);
     }
@@ -492,6 +556,7 @@ pub fn launch_path(path: &str) -> bool {
         let Ok(c) = std::ffi::CString::new(path) else {
             return false;
         };
+        // SAFETY: `c` is a valid NUL-terminated C string alive for the call.
         unsafe { sys::renku_db_launch_path(c.as_ptr()) == 0 }
     }
     #[cfg(not(target_os = "haiku"))]
@@ -507,6 +572,7 @@ pub fn launch_signature(sig: &str) -> bool {
         let Ok(c) = std::ffi::CString::new(sig) else {
             return false;
         };
+        // SAFETY: `c` is a valid NUL-terminated C string alive for the call.
         unsafe { sys::renku_db_launch_signature(c.as_ptr()) == 0 }
     }
     #[cfg(not(target_os = "haiku"))]
@@ -516,15 +582,33 @@ pub fn launch_signature(sig: &str) -> bool {
     }
 }
 
+/// Validates that a companion shell app binary name is a single safe path
+/// component (no `/`, `\`, `..`, NUL, or control characters).
+pub fn is_safe_shell_binary_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("..")
+        && !name.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
 /// Launches a RenkuOS companion shell app by probing `/boot/system/apps/<Name>`
-/// and `/boot/home/config/apps/<Name>` before falling back to signature launch.
+/// and `<home>/config/apps/<Name>` before falling back to signature launch.
 pub fn launch_shell_app(app_binary_name: &str, signature: &str) -> bool {
+    if !is_safe_shell_binary_name(app_binary_name) {
+        return false;
+    }
     let sys_path = format!("/boot/system/apps/{app_binary_name}");
     if launch_path(&sys_path) {
         return true;
     }
-    let home_path = format!("/boot/home/config/apps/{app_binary_name}");
-    if launch_path(&home_path) {
+    let home_path = renku_kit::user_home_dir("/boot/home")
+        .join("config/apps")
+        .join(app_binary_name);
+    if launch_path(&home_path.to_string_lossy()) {
         return true;
     }
     launch_signature(signature)
@@ -536,6 +620,7 @@ pub fn inspect_app_path(path: &str) -> Option<(String, String)> {
         let c = std::ffi::CString::new(path).ok()?;
         let mut sig = [0 as std::ffi::c_char; 160];
         let mut name = [0 as std::ffi::c_char; 128];
+        // SAFETY: `c`, `sig`, and `name` are valid stack buffers of their declared sizes.
         let rc = unsafe {
             sys::renku_db_inspect_app_path(
                 c.as_ptr(),
@@ -570,6 +655,7 @@ pub fn load_app_icon_bgra(path: &str, signature: &str, dim: u32) -> Option<Vec<u
         let byte_len = (d as usize).checked_mul(d as usize)?.checked_mul(4)?;
         let out_cap = u32::try_from(byte_len).ok()?;
         let mut out = vec![0u8; byte_len];
+        // SAFETY: `cp`, `cs`, and `out` (sized `out_cap`) remain valid for the call.
         let rc = unsafe {
             sys::renku_db_load_icon_bgra(cp.as_ptr(), cs.as_ptr(), d, out.as_mut_ptr(), out_cap)
         };
@@ -591,6 +677,7 @@ pub fn refresh_local_clock(tray: &mut TrayStatus) {
     #[cfg(target_os = "haiku")]
     {
         let mut is_dark = u8::from(tray.is_dark);
+        // SAFETY: All 7 out-pointers reference initialized fields of `tray` / local `is_dark`.
         let rc = unsafe {
             sys::renku_db_query_local_clock(
                 &mut tray.hour,
@@ -614,6 +701,7 @@ pub fn refresh_local_clock(tray: &mut TrayStatus) {
 
 pub fn start_watcher() {
     #[cfg(target_os = "haiku")]
+    // SAFETY: Idempotent C++ watcher thread initializer; paired with `stop_watcher`.
     unsafe {
         let _ = sys::renku_db_watcher_start();
     }
@@ -621,6 +709,7 @@ pub fn start_watcher() {
 
 pub fn take_watcher_events() -> u32 {
     #[cfg(target_os = "haiku")]
+    // SAFETY: Atomic exchange of watcher event bitmask in C++ bridge.
     unsafe {
         sys::renku_db_watcher_take_events()
     }
@@ -632,6 +721,7 @@ pub fn take_watcher_events() -> u32 {
 
 pub fn stop_watcher() {
     #[cfg(target_os = "haiku")]
+    // SAFETY: Idempotent C++ watcher teardown called before BApplication exit.
     unsafe {
         let _ = sys::renku_db_watcher_stop();
     }
@@ -639,6 +729,7 @@ pub fn stop_watcher() {
 
 pub fn install_deskbar_ipc(position: DeskbarPosition, expanded: bool, always_on_top: bool) {
     #[cfg(target_os = "haiku")]
+    // SAFETY: Registers Deskbar IPC filter on active BApplication; paired with `uninstall_deskbar_ipc`.
     unsafe {
         let _ = sys::renku_db_ipc_install(
             position.to_haiku_location(),
@@ -652,6 +743,7 @@ pub fn install_deskbar_ipc(position: DeskbarPosition, expanded: bool, always_on_
 
 pub fn uninstall_deskbar_ipc() {
     #[cfg(target_os = "haiku")]
+    // SAFETY: Idempotent unregistration of Deskbar IPC filter prior to BApplication teardown.
     unsafe {
         sys::renku_db_ipc_uninstall();
     }
@@ -659,6 +751,7 @@ pub fn uninstall_deskbar_ipc() {
 
 pub fn update_deskbar_ipc_state(position: DeskbarPosition, expanded: bool, always_on_top: bool) {
     #[cfg(target_os = "haiku")]
+    // SAFETY: Updates atomic/mutex-guarded IPC state in C++ bridge with scalar args.
     unsafe {
         sys::renku_db_ipc_update_state(
             position.to_haiku_location(),
@@ -674,6 +767,7 @@ pub fn poll_deskbar_ipc_command() -> Option<DeskbarIpcCommand> {
     #[cfg(target_os = "haiku")]
     {
         let mut raw = sys::DbIpcCommandRaw::default();
+        // SAFETY: `raw` is a stack-allocated `DbIpcCommandRaw` whose ABI matches C++ `static_assert`.
         if unsafe { sys::renku_db_ipc_poll_command(&mut raw) } == 0 {
             return None;
         }
@@ -699,6 +793,7 @@ pub fn poll_deskbar_ipc_command() -> Option<DeskbarIpcCommand> {
 
 pub fn check_slide_hide_watchdog() {
     #[cfg(target_os = "haiku")]
+    // SAFETY: Stateless C++ watchdog poll restoring Deskbar if slide-hide timed out.
     unsafe {
         sys::renku_db_check_slide_hide_watchdog();
     }
@@ -706,6 +801,7 @@ pub fn check_slide_hide_watchdog() {
 
 pub fn system_power(reboot: bool) {
     #[cfg(target_os = "haiku")]
+    // SAFETY: Scalar boolean forwarded to C++ BRoster/shutdown helper.
     unsafe {
         let _ = sys::renku_db_system_power(i32::from(reboot));
     }
@@ -728,6 +824,7 @@ pub fn init_replicant_tray(
     persist_settings: bool,
 ) -> bool {
     #[cfg(target_os = "haiku")]
+    // SAFETY: Scalar coordinates/colors passed to C++ replicant tray initializer on Window 0.
     unsafe {
         sys::renku_db_replicant_tray_init(
             x,
@@ -761,6 +858,7 @@ pub fn configure_replicant_tray(
     vertical_wrap: bool,
 ) {
     #[cfg(target_os = "haiku")]
+    // SAFETY: Scalar layout/theme args posted asynchronously to Window 0 looper.
     unsafe {
         sys::renku_db_replicant_tray_configure(
             x,
@@ -786,6 +884,7 @@ pub fn query_replicant_tray_metrics() -> crate::replicants::ReplicantTrayMetrics
         let mut count = 0u32;
         let mut w = 0.0f32;
         let mut h = 0.0f32;
+        // SAFETY: `count`, `w`, and `h` are initialized stack locals for the call.
         unsafe {
             sys::renku_db_replicant_tray_metrics(&mut count, &mut w, &mut h);
         }
@@ -848,5 +947,17 @@ mod tests {
         let mut dark = base;
         dark.is_dark = !base.is_dark;
         assert!(!base.visually_equal(&dark, false));
+    }
+
+    #[test]
+    fn shell_binary_name_rejects_traversal_and_path_separators() {
+        assert!(is_safe_shell_binary_name("RenkuSpotLight"));
+        assert!(!is_safe_shell_binary_name(""));
+        assert!(!is_safe_shell_binary_name("."));
+        assert!(!is_safe_shell_binary_name(".."));
+        assert!(!is_safe_shell_binary_name("../bin/sh"));
+        assert!(!is_safe_shell_binary_name("sub/App"));
+        assert!(!is_safe_shell_binary_name("App\0Bad"));
+        assert!(!launch_shell_app("../bin/sh", ""));
     }
 }

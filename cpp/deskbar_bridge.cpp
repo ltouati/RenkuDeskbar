@@ -1675,6 +1675,11 @@ struct DbTeamRaw {
 	char     name[128];
 	char     active_window_title[256];
 };
+static_assert(sizeof(DbTeamRaw) == 1068, "DbTeamRaw ABI mismatch");
+static_assert(offsetof(DbTeamRaw, signature) == 9, "DbTeamRaw::signature offset");
+static_assert(offsetof(DbTeamRaw, path) == 169, "DbTeamRaw::path offset");
+static_assert(offsetof(DbTeamRaw, name) == 681, "DbTeamRaw::name offset");
+static_assert(offsetof(DbTeamRaw, active_window_title) == 809, "DbTeamRaw::active_window_title offset");
 
 struct DbWindowRaw {
 	int32_t  token;
@@ -1686,12 +1691,17 @@ struct DbWindowRaw {
 	float    frame_h;
 	char     title[256];
 };
+static_assert(sizeof(DbWindowRaw) == 280, "DbWindowRaw ABI mismatch");
+static_assert(offsetof(DbWindowRaw, frame_w) == 16, "DbWindowRaw::frame_w offset");
+static_assert(offsetof(DbWindowRaw, title) == 24, "DbWindowRaw::title offset");
 
 struct DbIpcCommandRaw {
 	int32_t kind;
 	int32_t value;
 	uint8_t flag;
 };
+static_assert(sizeof(DbIpcCommandRaw) == 12, "DbIpcCommandRaw ABI mismatch");
+static_assert(offsetof(DbIpcCommandRaw, flag) == 8, "DbIpcCommandRaw::flag offset");
 
 int32_t
 renku_db_query_screen(float* out_w, float* out_h, uint8_t* out_r, uint8_t* out_g, uint8_t* out_b)
