@@ -7,6 +7,7 @@
 //! 4×4 SSAA vector icons, 5-locale `.catkeys` catalog, and native zero-fork
 //! Haiku/RenkuOS bridge.
 
+pub mod autostart;
 pub mod bridge;
 pub mod i18n;
 pub mod icons;

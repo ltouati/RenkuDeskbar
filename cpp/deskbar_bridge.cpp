@@ -158,6 +158,8 @@ static const uint32 kMsgRealignReplicants = 'Algn';
 // Internal messages dispatched asynchronously onto Window 0's RenkuReplicantTray
 static const uint32 kMsgLoadSavedReplicants = 'rldr';
 static const uint32 kMsgTrayConfigure = 'rtcf';
+// Live settings & pinned-app reload broadcast from RenkuDeskbar Preferences
+static const uint32 kMsgReloadSettings = 'Rcfg';
 // Temporary Deskbar visibility toggle during workspace slide transitions
 static const uint32 kMsgSetSlideHidden = 'RShd';
 static constexpr bigtime_t kSlideHideWatchdogUs = 2500000LL;
@@ -256,7 +258,7 @@ public:
 
 // BDeskbar IPC protocol state & native Haiku BShelf replicant tray
 struct DeskbarIpcCommand {
-	int32_t kind;   // 1=SetLocation, 2=Expand, 3=AlwaysOnTop, 4=AutoRaise, 5=AutoHide
+	int32_t kind;   // 1=SetLocation, 2=Expand, 3=AlwaysOnTop, 4=AutoRaise, 5=AutoHide, 6=ReloadSettings
 	int32_t value;
 	uint8_t flag;
 };
@@ -279,9 +281,9 @@ static bool gIpcExpanded = true;
 static bool gIpcAlwaysOnTop = true;
 static bool gIpcAutoRaise = false;
 static bool gIpcAutoHide = false;
-// Coalesced O(1) latest-value slots per command kind (1..=5) to prevent queue DoS
-static bool gIpcPendingMask[5] = {false, false, false, false, false};
-static DeskbarIpcCommand gIpcPendingSlots[5] = {};
+// Coalesced O(1) latest-value slots per command kind (1..=6) to prevent queue DoS
+static bool gIpcPendingMask[6] = {false, false, false, false, false, false};
+static DeskbarIpcCommand gIpcPendingSlots[6] = {};
 static BMessageFilter* gDeskbarFilter = nullptr;
 static BMessenger gTrayMessenger;
 
@@ -300,7 +302,7 @@ static std::atomic<uint64_t> gTmpSaveSeq{1};
 static void
 queue_ipc_command_locked(int32_t kind, int32_t value, uint8_t flag)
 {
-	if (kind < 1 || kind > 5)
+	if (kind < 1 || kind > 6)
 		return;
 	int idx = kind - 1;
 	gIpcPendingSlots[idx] = {kind, value, flag};
@@ -1628,6 +1630,14 @@ public:
 				}
 				return B_SKIP_MESSAGE;
 			}
+			case kMsgReloadSettings: {
+				{
+					std::lock_guard<std::mutex> lock(gIpcMutex);
+					queue_ipc_command_locked(6, 0, 0);
+				}
+				gWatcherEvents.fetch_or(kEvIpc, std::memory_order_release);
+				return B_SKIP_MESSAGE;
+			}
 			case kMsgAddAddOn:
 			case kMsgAddView:
 			case kMsgHasItem:
@@ -2371,7 +2381,7 @@ renku_db_ipc_poll_command(DbIpcCommandRaw* out)
 	if (out == nullptr)
 		return 0;
 	std::lock_guard<std::mutex> lock(gIpcMutex);
-	for (int i = 0; i < 5; ++i) {
+	for (int i = 0; i < 6; ++i) {
 		if (gIpcPendingMask[i]) {
 			gIpcPendingMask[i] = false;
 			out->kind = gIpcPendingSlots[i].kind;
@@ -2381,6 +2391,63 @@ renku_db_ipc_poll_command(DbIpcCommandRaw* out)
 		}
 	}
 	return 0;
+}
+
+int32_t
+renku_db_notify_settings_changed(void)
+{
+	if (be_roster == nullptr)
+		return 0;
+	const char* targets[2] = {
+		"application/x-vnd.Be-TSKB",
+		"application/x-vnd.RenkuOS-Deskbar"
+	};
+	int32_t notified = 0;
+	for (int i = 0; i < 2; ++i) {
+		if (!be_roster->IsRunning(targets[i]))
+			continue;
+		BMessenger msgr(targets[i]);
+		if (msgr.IsValid()) {
+			BMessage msg(kMsgReloadSettings);
+			if (msgr.SendMessage(&msg, static_cast<BHandler*>(nullptr),
+				kIpcTimeout) == B_OK) {
+				++notified;
+			}
+		}
+	}
+	return notified;
+}
+
+int32_t
+renku_db_runtime_status(void)
+{
+	if (be_roster == nullptr)
+		return 0;
+	if (be_roster->IsRunning("application/x-vnd.RenkuOS-Deskbar"))
+		return 2;
+	app_info info;
+	if (be_roster->GetAppInfo("application/x-vnd.Be-TSKB", &info) == B_OK) {
+		if (info.ref.name != nullptr
+			&& std::strcmp(info.ref.name, "RenkuDeskbar") == 0) {
+			return 2;
+		}
+		return 1;
+	}
+	return 0;
+}
+
+int32_t
+renku_db_switch_to_renku_deskbar(void)
+{
+	if (be_roster == nullptr)
+		return -1;
+	BEntry entry("/boot/system/apps/RenkuDeskbar", true);
+	entry_ref ref;
+	if (entry.InitCheck() != B_OK || !entry.Exists() || entry.GetRef(&ref) != B_OK)
+		return -2;
+	const char* args[1] = {"--replace"};
+	status_t st = be_roster->Launch(&ref, 1, args);
+	return (st == B_OK || st == B_ALREADY_RUNNING) ? 0 : static_cast<int32_t>(st);
 }
 
 int32_t

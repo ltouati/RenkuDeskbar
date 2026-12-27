@@ -452,6 +452,75 @@ impl DeskbarModel {
         cx.notify();
     }
 
+    /// Reloads `settings.json` and `pinned.json` from disk after an external
+    /// edit (such as `RenkuDeskbar Preferences`) and applies position, layout,
+    /// clock, window-level, preview, and pinned-app changes live.
+    pub fn reload_settings_from_disk(&mut self, cx: &mut Context<Self>) {
+        let next_settings = DeskbarSettings::load(&self.settings_path);
+        let next_pins = PinnedStore::load_or_default(&self.pinned_path);
+
+        let geom_changed = next_settings.position != self.settings.position
+            || next_settings.expanded != self.settings.expanded
+            || next_settings.show_date != self.settings.show_date
+            || next_settings.show_seconds != self.settings.show_seconds;
+        let aot_changed = next_settings.always_on_top != self.settings.always_on_top;
+
+        self.settings = next_settings;
+        self.pinned_store = next_pins;
+        self.pin_drag = None;
+
+        if !self.settings.show_window_previews
+            && matches!(self.popover, PopoverMode::WindowPreview(_))
+        {
+            let _ = self.hover_ctrl.dismiss();
+            self.hide_popover(cx);
+        }
+        if geom_changed {
+            self.hide_popover(cx);
+        }
+
+        self.refresh_teams();
+        bridge::update_deskbar_ipc_state(
+            self.settings.position,
+            self.settings.expanded,
+            self.settings.always_on_top,
+        );
+        if aot_changed && let Some(bar_handle) = self.bar_handle {
+            self.platform
+                .set_window_always_on_top(bar_handle, self.settings.always_on_top);
+        }
+
+        self.screen = bridge::query_screen();
+        let rect = compute_bar_rect_with_tray_height(
+            self.screen.bounds,
+            self.settings.position,
+            self.settings.expanded,
+            self.pinned_slots.len(),
+            self.running_apps.len(),
+            self.replicants.content_h,
+        );
+        if geom_changed
+            || (rect.x - self.bar_rect.x).abs() >= 1.0
+            || (rect.y - self.bar_rect.y).abs() >= 1.0
+            || (rect.w - self.bar_rect.w).abs() >= 1.0
+            || (rect.h - self.bar_rect.h).abs() >= 1.0
+        {
+            self.bar_rect = rect;
+            if let Some(bar_handle) = self.bar_handle {
+                self.platform.set_window_frame(
+                    bar_handle,
+                    rect.x,
+                    rect.y,
+                    rect.w.round() as u32,
+                    rect.h.round() as u32,
+                );
+            }
+        }
+        self.last_tray_config = None;
+        self.sync_replicant_tray();
+        cx.notify();
+    }
+
     pub fn show_popover_at(&mut self, pop_rect: ScreenRect, cx: &mut Context<Self>) {
         let Some(pop_handle) = self.popover_handle else {
             return;
@@ -743,6 +812,9 @@ impl DeskbarModel {
                 DeskbarIpcCommand::AutoHide(v) => {
                     self.settings.auto_hide = v;
                     self.save_settings();
+                }
+                DeskbarIpcCommand::ReloadSettings => {
+                    self.reload_settings_from_disk(cx);
                 }
             }
         }

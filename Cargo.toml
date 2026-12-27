@@ -9,6 +9,10 @@ description = "Modern Rust + GPUI Deskbar for RenkuOS with Pinned Apps, all 6 sc
 name = "renku-deskbar"
 path = "src/bin/renku_deskbar/main.rs"
 
+[[bin]]
+name = "renku-deskbar-prefs"
+path = "src/bin/renku_deskbar_prefs/main.rs"
+
 [dependencies]
 gpui = { version = "0.3.0", default-features = false }
 gpui-renku = { git = "https://github.com/ltouati/renku-gpui", branch = "main" }

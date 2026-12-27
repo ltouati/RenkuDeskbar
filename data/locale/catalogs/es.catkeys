@@ -46,3 +46,31 @@ Sep	RenkuDeskbar		sep
 Oct	RenkuDeskbar		oct
 Nov	RenkuDeskbar		nov
 Dec	RenkuDeskbar		dic
+Deskbar Preferences…	RenkuDeskbar		Preferencias de Deskbar…
+Layout & Behavior	RenkuDeskbar		Diseño y comportamiento
+Clock & Startup	RenkuDeskbar		Reloj e inicio
+Screen Position	RenkuDeskbar		Posición en pantalla
+Behavior	RenkuDeskbar		Comportamiento
+Show live window previews on hover	RenkuDeskbar		Mostrar vistas previas al pasar el puntero
+Expand vertical rail	RenkuDeskbar		Expandir barra vertical
+Shows all pinned and running apps in Left or Right positions.	RenkuDeskbar		Muestra todas las apps fijadas y abiertas a la izquierda o derecha.
+Reset Pinned Apps	RenkuDeskbar		Restablecer fijadas
+Restore Defaults	RenkuDeskbar		Valores predeterminados
+Clock	RenkuDeskbar		Reloj
+Show date in clock	RenkuDeskbar		Mostrar fecha en el reloj
+Show seconds	RenkuDeskbar		Mostrar segundos
+Startup	RenkuDeskbar		Inicio
+Start RenkuDeskbar automatically at boot	RenkuDeskbar		Iniciar RenkuDeskbar automáticamente al arrancar
+Replaces the classic Deskbar when RenkuOS boots. Uncheck and restart to revert.	RenkuDeskbar		Reemplaza el Deskbar clásico al iniciar RenkuOS. Desmarca y reinicia para revertir.
+Active now: RenkuDeskbar	RenkuDeskbar		Activo: RenkuDeskbar
+Active now: Classic Deskbar	RenkuDeskbar		Activo: Deskbar clásico
+Active now: Not running	RenkuDeskbar		Activo: Detenido
+Switch to RenkuDeskbar Now	RenkuDeskbar		Cambiar a RenkuDeskbar ahora
+Pinned apps:	RenkuDeskbar		Fijadas:
+Settings saved.	RenkuDeskbar		Preferencias guardadas.
+RenkuDeskbar enabled at boot.	RenkuDeskbar		RenkuDeskbar activado al inicio.
+Classic Deskbar restored for next boot.	RenkuDeskbar		Deskbar clásico restaurado para el próximo inicio.
+Pinned apps restored to defaults.	RenkuDeskbar		Apps fijadas restablecidas.
+Defaults restored.	RenkuDeskbar		Valores predeterminados restaurados.
+Switched to RenkuDeskbar.	RenkuDeskbar		Cambiado a RenkuDeskbar.
+Could not launch RenkuDeskbar.	RenkuDeskbar		No se pudo iniciar RenkuDeskbar.

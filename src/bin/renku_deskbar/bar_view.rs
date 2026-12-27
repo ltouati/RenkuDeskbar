@@ -700,6 +700,8 @@ impl DeskbarView {
             bar_w,
             bar_h,
             replicant_metrics,
+            expanded,
+            show_date,
             date_text,
             time_text,
             pinned_items,
@@ -713,6 +715,8 @@ impl DeskbarView {
             let bar_w = st.bar_rect.w;
             let bar_h = st.bar_rect.h;
             let replicant_metrics = st.replicants;
+            let expanded = st.settings.expanded;
+            let show_date = st.settings.show_date;
             let show_seconds = st.settings.show_seconds;
             let date_text = st
                 .catalog
@@ -722,26 +726,32 @@ impl DeskbarView {
             } else {
                 format!("{:02}:{:02}", tray.hour, tray.minute)
             };
+            let pin_limit = if expanded { usize::MAX } else { 4 };
             let pinned_items: Vec<(usize, PinnedSlot, Option<Arc<RenderImage>>)> = st
                 .pinned_slots
                 .clone()
                 .into_iter()
+                .take(pin_limit)
                 .enumerate()
                 .map(|(i, slot)| {
                     let ic = st.icon_for(&slot.app.path, &slot.app.signature);
                     (i, slot, ic)
                 })
                 .collect();
-            let running_items: Vec<(usize, RunningAppEntry, Option<Arc<RenderImage>>)> = st
-                .running_apps
-                .clone()
-                .into_iter()
-                .enumerate()
-                .map(|(i, app)| {
-                    let ic = st.icon_for(&app.path, &app.signature);
-                    (i, app, ic)
-                })
-                .collect();
+            let running_items: Vec<(usize, RunningAppEntry, Option<Arc<RenderImage>>)> = if expanded
+            {
+                st.running_apps
+                    .clone()
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, app)| {
+                        let ic = st.icon_for(&app.path, &app.signature);
+                        (i, app, ic)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
             (
                 p,
                 pos,
@@ -750,12 +760,15 @@ impl DeskbarView {
                 bar_w,
                 bar_h,
                 replicant_metrics,
+                expanded,
+                show_date,
                 date_text,
                 time_text,
                 pinned_items,
                 running_items,
             )
         });
+        let _ = expanded;
         let total_pins = pinned_items.len();
 
         let menu_anchor_y = if is_top_anchor {
@@ -899,42 +912,43 @@ impl DeskbarView {
             );
         }
 
-        status_tray = status_tray.child(
-            div()
-                .id("db-v-clock-row")
-                .cursor_pointer()
-                .w_full()
-                .h(px(VERTICAL_CLOCK_ROW_HEIGHT))
-                .rounded(px(4.0))
-                .hover(|s| s.bg(rgba(p.btn_hover_rgba)))
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .on_mouse_down(MouseButton::Left, {
-                    let m = self.model.clone();
-                    move |_, _, cx| {
-                        cx.stop_propagation();
-                        m.update(cx, |st, cx| {
-                            st.launch_shell_overlay(ShellApp::NotificationCenter, cx);
-                        });
-                    }
-                })
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .text_color(rgb(p.text))
-                        .whitespace_nowrap()
-                        .child(SharedString::from(time_text)),
-                )
-                .child(
-                    div()
-                        .text_size(px(10.5))
-                        .text_color(rgb(p.subtext))
-                        .whitespace_nowrap()
-                        .child(SharedString::from(date_text)),
-                ),
-        );
+        let mut clock_row = div()
+            .id("db-v-clock-row")
+            .cursor_pointer()
+            .w_full()
+            .h(px(VERTICAL_CLOCK_ROW_HEIGHT))
+            .rounded(px(4.0))
+            .hover(|s| s.bg(rgba(p.btn_hover_rgba)))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .on_mouse_down(MouseButton::Left, {
+                let m = self.model.clone();
+                move |_, _, cx| {
+                    cx.stop_propagation();
+                    m.update(cx, |st, cx| {
+                        st.launch_shell_overlay(ShellApp::NotificationCenter, cx);
+                    });
+                }
+            })
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(rgb(p.text))
+                    .whitespace_nowrap()
+                    .child(SharedString::from(time_text)),
+            );
+        if show_date {
+            clock_row = clock_row.child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(rgb(p.subtext))
+                    .whitespace_nowrap()
+                    .child(SharedString::from(date_text)),
+            );
+        }
+        status_tray = status_tray.child(clock_row);
 
         // Pinned Apps 4-column grid inside the vertical rail
         let pin_rows = total_pins.div_ceil(4).max(1) as f32;

@@ -2,7 +2,7 @@ name			renku_deskbar
 version			@VERSION@-1
 architecture	x86_64
 summary			"Modern Rust + GPUI Deskbar for RenkuOS with Pinned Apps and live window previews"
-description		"RenkuDeskbar is a modern Rust + GPUI Deskbar for RenkuOS featuring translucent Concept B styling across all 6 native screen positions (Bottom, Top, Top-Right, Top-Left, Bottom-Right, Bottom-Left), pinned quick-launch apps with drag-to-reorder and Tracker drop-to-pin, Concept C roll-over live window preview popovers, native RenkuOS App Menu, a native Haiku BShelf replicant tray (ProcessController, desklink, NetworkStatus, PowerStatus, RenkuShellTray, and BDeskbar add-ons), localized Clock/Date, and full BDeskbar IPC compatibility."
+description		"RenkuDeskbar is a modern Rust + GPUI Deskbar for RenkuOS featuring translucent Concept B styling across all 6 native screen positions (Bottom, Top, Top-Right, Top-Left, Bottom-Right, Bottom-Left), pinned quick-launch apps with drag-to-reorder and Tracker drop-to-pin, Concept C roll-over live window preview popovers, native RenkuOS App Menu, a native Haiku BShelf replicant tray (ProcessController, desklink, NetworkStatus, PowerStatus, RenkuShellTray, and BDeskbar add-ons), localized Clock/Date, a native Preferences panel with boot-autostart control, and full BDeskbar IPC compatibility."
 packager		"RenkuOS Contributors <contributors@renkuos.org>"
 vendor			"RenkuOS"
 licenses {
@@ -14,7 +14,9 @@ copyrights {
 provides {
 	renku_deskbar = @VERSION@
 	app:renkudeskbar = @VERSION@
+	app:renkudeskbarprefs = @VERSION@
 	cmd:renku_deskbar = @VERSION@
+	cmd:renku_deskbar_prefs = @VERSION@
 }
 requires {
 	haiku

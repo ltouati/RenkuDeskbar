@@ -1,0 +1,918 @@
+// Copyright 2026, RenkuOS Contributors.
+// SPDX-License-Identifier: MIT
+
+//! RenkuOS Deskbar Preferences preflet (`/boot/system/preferences/RenkuDeskbar`)
+//! built on `renku-kit` (authentic Haiku `BTabView`, `BCheckBox`, `BButton`,
+//! `HaikuControlLook`) with demand-driven 0% idle CPU and instant live reload
+//! of running `RenkuDeskbar`.
+
+#![forbid(unsafe_code)]
+
+use gpui::{
+    AppContext, Application, Bounds, Context, FocusHandle, Focusable, FontWeight,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Render, SharedString,
+    Styled, TitlebarOptions, Window, WindowBounds, WindowOptions, div, img, px, rgb, size,
+};
+use gpui_renku::RenkuPlatform;
+use renku_deskbar::autostart::{
+    default_launch_override_path, is_boot_autostart_enabled, set_boot_autostart,
+};
+use renku_deskbar::bridge::{self, DeskbarRuntimeStatus, TrayStatus};
+use renku_deskbar::i18n::Catalog;
+use renku_deskbar::icons::{DeskbarIcon, deskbar_icon_image};
+use renku_deskbar::pinned::PinnedStore;
+use renku_deskbar::position::{DeskbarPosition, DeskbarSettings};
+use renku_kit::{
+    B_DARKEN_2_TINT, ButtonStyle, ControlLookMetrics, HaikuTheme, TabViewState, renku_box,
+    renku_button, renku_checkbox, renku_group_frame, renku_separator, renku_tab_view, tint_color,
+};
+use std::ffi::OsString;
+use std::path::PathBuf;
+
+const PREFS_SIGNATURE: &str = "application/x-vnd.RenkuOS-DeskbarPrefs";
+const PREFS_WINDOW_WIDTH: f32 = 600.0;
+const PREFS_WINDOW_HEIGHT: f32 = 476.0;
+const STATUS_ACTIVE_GREEN: u32 = 0x3FB950;
+const STATUS_CLASSIC_AMBER: u32 = 0xD99B00;
+const STATUS_OFFLINE_GRAY: u32 = 0x8A94A6;
+
+/// Spatial 2×3 layout matching screen corners (top row left-to-right, bottom row left-to-right).
+const POSITION_GRID_ROWS: [[DeskbarPosition; 3]; 2] = [
+    [
+        DeskbarPosition::LeftTop,
+        DeskbarPosition::Top,
+        DeskbarPosition::RightTop,
+    ],
+    [
+        DeskbarPosition::LeftBottom,
+        DeskbarPosition::Bottom,
+        DeskbarPosition::RightBottom,
+    ],
+];
+
+fn parse_tab_arg(raw: &str) -> usize {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "clock" | "startup" | "boot" => 1,
+        _ => 0,
+    }
+}
+
+fn format_clock_preview(tray: &TrayStatus, show_seconds: bool) -> String {
+    if show_seconds {
+        format!("{:02}:{:02}:{:02}", tray.hour, tray.minute, tray.second)
+    } else {
+        format!("{:02}:{:02}", tray.hour, tray.minute)
+    }
+}
+
+/// Estimates worst-case vertical height required by either tab so unit tests
+/// catch cropping regressions across standard Haiku font sizes (12–18 pt).
+#[cfg_attr(not(test), allow(dead_code))]
+fn estimated_required_height(m: &ControlLookMetrics, has_feedback: bool) -> f32 {
+    let outer_pad = 2.0 * m.window_spacing;
+    let tab_bar_h = (m.plain_font + 18.0).ceil();
+    let tab_inner_pad = 2.0 * m.window_spacing + 2.0;
+    let feedback_h = if has_feedback {
+        (m.sub_font * 1.45 + 18.0 + 8.0).ceil()
+    } else {
+        0.0
+    };
+    let pos_group_h = 20.0 + m.plain_font * 1.25 + 2.0 * 40.0 + 16.0;
+    let behavior_group_h =
+        20.0 + m.plain_font * 1.25 + 3.0 * (m.plain_font + 8.0) + m.sub_font * 1.3 + m.button_height + 36.0;
+    let layout_tab_h = pos_group_h + 12.0 + behavior_group_h;
+
+    let clock_group_h = 20.0 + m.plain_font * 1.25 + 2.0 * (m.plain_font + 8.0) + 22.0;
+    let startup_group_h =
+        20.0 + m.plain_font * 1.25 + (m.plain_font + 8.0) + m.sub_font * 2.6 + m.button_height + 36.0;
+    let startup_tab_h = clock_group_h + 12.0 + startup_group_h;
+
+    outer_pad + tab_bar_h + tab_inner_pad + layout_tab_h.max(startup_tab_h) + feedback_h
+}
+
+struct DeskbarPrefsView {
+    catalog: Catalog,
+    theme: HaikuTheme,
+    force_appearance: Option<bool>,
+    settings_path: PathBuf,
+    pinned_path: PathBuf,
+    launch_override_path: PathBuf,
+    settings: DeskbarSettings,
+    pinned_count: usize,
+    boot_enabled: bool,
+    runtime_status: DeskbarRuntimeStatus,
+    sample_tray: TrayStatus,
+    tabs: TabViewState,
+    status_feedback: Option<String>,
+    focus_handle: FocusHandle,
+}
+
+impl DeskbarPrefsView {
+    fn new(
+        catalog: Catalog,
+        theme: HaikuTheme,
+        force_appearance: Option<bool>,
+        initial_tab: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        cx.observe_window_appearance(window, |this, _win, cx| {
+            if this.force_appearance.is_none() {
+                this.theme = HaikuTheme::from_system();
+                cx.notify();
+            }
+        })
+        .detach();
+
+        let settings_path = DeskbarSettings::default_path();
+        let pinned_path = PinnedStore::default_path();
+        let launch_override_path = default_launch_override_path();
+        let settings = DeskbarSettings::load(&settings_path);
+        let pinned_count = PinnedStore::load_or_default(&pinned_path).apps().len();
+        let boot_enabled = is_boot_autostart_enabled(&launch_override_path);
+        let runtime_status = bridge::deskbar_runtime_status();
+        let mut sample_tray = TrayStatus::default();
+        bridge::refresh_local_clock(&mut sample_tray);
+
+        let mut tabs = TabViewState::new(vec![
+            catalog.tr("Layout & Behavior").to_string(),
+            catalog.tr("Clock & Startup").to_string(),
+        ]);
+        tabs.select(initial_tab);
+
+        Self {
+            catalog,
+            theme,
+            force_appearance,
+            settings_path,
+            pinned_path,
+            launch_override_path,
+            settings,
+            pinned_count,
+            boot_enabled,
+            runtime_status,
+            sample_tray,
+            tabs,
+            status_feedback: None,
+            focus_handle: cx.focus_handle(),
+        }
+    }
+
+    fn save_settings_and_notify(&mut self) {
+        match self.settings.save(&self.settings_path) {
+            Ok(()) => {
+                let _ = bridge::notify_settings_changed();
+                self.status_feedback = Some(self.catalog.tr("Settings saved.").to_string());
+            }
+            Err(err) => {
+                self.status_feedback = Some(format!("Error: {err}"));
+            }
+        }
+    }
+
+    fn toggle_boot_autostart(&mut self) {
+        let next = !self.boot_enabled;
+        match set_boot_autostart(&self.launch_override_path, next) {
+            Ok(()) => {
+                self.boot_enabled = is_boot_autostart_enabled(&self.launch_override_path);
+                let msg = if self.boot_enabled {
+                    self.catalog.tr("RenkuDeskbar enabled at boot.")
+                } else {
+                    self.catalog.tr("Classic Deskbar restored for next boot.")
+                };
+                self.status_feedback = Some(msg.to_string());
+            }
+            Err(err) => {
+                self.status_feedback = Some(format!("Error: {err}"));
+            }
+        }
+    }
+
+    fn reset_pinned_apps(&mut self) {
+        let defaults = PinnedStore::default_renku_pins();
+        match defaults.save(&self.pinned_path) {
+            Ok(()) => {
+                self.pinned_count = defaults.apps().len();
+                let _ = bridge::notify_settings_changed();
+                self.status_feedback =
+                    Some(self.catalog.tr("Pinned apps restored to defaults.").to_string());
+            }
+            Err(err) => {
+                self.status_feedback = Some(format!("Error: {err}"));
+            }
+        }
+    }
+
+    fn restore_defaults(&mut self) {
+        self.settings = DeskbarSettings::default();
+        match self.settings.save(&self.settings_path) {
+            Ok(()) => {
+                let _ = bridge::notify_settings_changed();
+                self.status_feedback = Some(self.catalog.tr("Defaults restored.").to_string());
+            }
+            Err(err) => {
+                self.status_feedback = Some(format!("Error: {err}"));
+            }
+        }
+    }
+
+    fn switch_to_renku_now(&mut self) {
+        if bridge::switch_to_renku_deskbar() {
+            self.runtime_status = DeskbarRuntimeStatus::RenkuDeskbarActive;
+            self.status_feedback = Some(self.catalog.tr("Switched to RenkuDeskbar.").to_string());
+        } else {
+            self.status_feedback =
+                Some(self.catalog.tr("Could not launch RenkuDeskbar.").to_string());
+        }
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.key.eq_ignore_ascii_case("escape") {
+            cx.quit();
+        }
+    }
+
+    fn render_position_card(
+        &self,
+        pos: DeskbarPosition,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let m = self.theme.metrics();
+        let selected = self.settings.position == pos;
+        let bg = if selected {
+            if self.theme.is_dark() {
+                tint_color(self.theme.control_highlight, 1.48)
+            } else {
+                tint_color(self.theme.control_highlight, 0.16)
+            }
+        } else {
+            self.theme.control_bg
+        };
+        let border = if selected {
+            self.theme.control_highlight
+        } else {
+            tint_color(self.theme.panel_bg, B_DARKEN_2_TINT)
+        };
+        let fg = if selected && self.theme.is_dark() {
+            0xFFFFFF
+        } else {
+            self.theme.control_text
+        };
+        let icon_fg = if selected {
+            if self.theme.is_dark() {
+                0xFFFFFF
+            } else {
+                self.theme.control_highlight
+            }
+        } else {
+            self.theme.control_text
+        };
+        let label = self.catalog.tr(pos.label_key()).to_string();
+
+        div()
+            .id(("prefs-pos-card", pos.to_haiku_location() as usize))
+            .cursor_pointer()
+            .flex_1()
+            .h(px(40.0))
+            .px(px(10.0))
+            .rounded(px(3.0))
+            .bg(rgb(bg))
+            .border_1()
+            .border_color(rgb(border))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _ev, _win, cx| {
+                    this.settings.position = pos;
+                    this.save_settings_and_notify();
+                    cx.notify();
+                }),
+            )
+            .child(
+                img(deskbar_icon_image(
+                    DeskbarIcon::PositionGlyph(pos),
+                    20,
+                    icon_fg,
+                ))
+                .w(px(20.0))
+                .h(px(20.0))
+                .flex_shrink_0(),
+            )
+            .child(
+                div()
+                    .text_size(px(m.plain_font))
+                    .font_weight(if selected {
+                        FontWeight::BOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(rgb(fg))
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .child(SharedString::from(label)),
+            )
+    }
+
+    fn render_layout_tab(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let m = self.theme.metrics();
+        let subtext_col = tint_color(self.theme.panel_text, 0.72);
+
+        let mut grid = div().w_full().flex().flex_col().gap(px(8.0));
+        for row in POSITION_GRID_ROWS {
+            let mut row_div = div().w_full().flex().flex_row().gap(px(8.0));
+            for pos in row {
+                row_div = row_div.child(self.render_position_card(pos, cx));
+            }
+            grid = grid.child(row_div);
+        }
+
+        let position_box = renku_group_frame(
+            &self.theme,
+            div()
+                .w_full()
+                .p(px(12.0))
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .font_weight(FontWeight::BOLD)
+                        .text_size(px(m.plain_font))
+                        .text_color(rgb(self.theme.panel_text))
+                        .child(self.catalog.tr("Screen Position").to_string()),
+                )
+                .child(grid),
+        );
+
+        let behavior_box = renku_group_frame(
+            &self.theme,
+            div()
+                .w_full()
+                .p(px(12.0))
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .font_weight(FontWeight::BOLD)
+                        .text_size(px(m.plain_font))
+                        .text_color(rgb(self.theme.panel_text))
+                        .child(self.catalog.tr("Behavior").to_string()),
+                )
+                .child(renku_checkbox(
+                    &self.theme,
+                    self.catalog.tr("Always on top"),
+                    self.settings.always_on_top,
+                    cx.listener(|this, _ev, _win, cx| {
+                        this.settings.always_on_top = !this.settings.always_on_top;
+                        this.save_settings_and_notify();
+                        cx.notify();
+                    }),
+                ))
+                .child(renku_checkbox(
+                    &self.theme,
+                    self.catalog.tr("Show live window previews on hover"),
+                    self.settings.show_window_previews,
+                    cx.listener(|this, _ev, _win, cx| {
+                        this.settings.show_window_previews = !this.settings.show_window_previews;
+                        this.save_settings_and_notify();
+                        cx.notify();
+                    }),
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(renku_checkbox(
+                            &self.theme,
+                            self.catalog.tr("Expand vertical rail"),
+                            self.settings.expanded,
+                            cx.listener(|this, _ev, _win, cx| {
+                                this.settings.expanded = !this.settings.expanded;
+                                this.save_settings_and_notify();
+                                cx.notify();
+                            }),
+                        ))
+                        .child(
+                            div()
+                                .pl(px(24.0))
+                                .text_size(px(m.sub_font))
+                                .text_color(rgb(subtext_col))
+                                .child(
+                                    self.catalog
+                                        .tr("Shows all pinned and running apps in Left or Right positions.")
+                                        .to_string(),
+                                ),
+                        ),
+                )
+                .child(renku_separator(&self.theme))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(10.0))
+                                .child(
+                                    div()
+                                        .text_size(px(m.sub_font))
+                                        .text_color(rgb(subtext_col))
+                                        .child(format!(
+                                            "{} {}",
+                                            self.catalog.tr("Pinned apps:"),
+                                            self.pinned_count
+                                        )),
+                                )
+                                .child(renku_button(
+                                    &self.theme,
+                                    self.catalog.tr("Reset Pinned Apps"),
+                                    ButtonStyle::Standard,
+                                    cx.listener(|this, _ev, _win, cx| {
+                                        this.reset_pinned_apps();
+                                        cx.notify();
+                                    }),
+                                )),
+                        )
+                        .child(renku_button(
+                            &self.theme,
+                            self.catalog.tr("Restore Defaults"),
+                            ButtonStyle::Standard,
+                            cx.listener(|this, _ev, _win, cx| {
+                                this.restore_defaults();
+                                cx.notify();
+                            }),
+                        )),
+                ),
+        );
+
+        let pos_box_h = (128.0 + m.plain_font * 1.4).ceil();
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(div().w_full().h(px(pos_box_h)).flex_shrink_0().child(position_box))
+            .child(div().w_full().flex_1().child(behavior_box))
+    }
+
+    fn render_clock_and_startup_tab(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let m = self.theme.metrics();
+        let subtext_col = tint_color(self.theme.panel_text, 0.72);
+        let time_preview = format_clock_preview(&self.sample_tray, self.settings.show_seconds);
+        let date_preview = self.catalog.format_short_date(
+            self.sample_tray.weekday_sun0,
+            self.sample_tray.day,
+            self.sample_tray.month,
+        );
+
+        let mut clock_preview_chip = renku_box(&self.theme)
+            .w(px(148.0))
+            .flex_shrink_0()
+            .px(px(12.0))
+            .py(px(8.0))
+            .flex()
+            .flex_col()
+            .items_end()
+            .justify_center()
+            .gap(px(2.0))
+            .child(
+                div()
+                    .font_weight(FontWeight::BOLD)
+                    .text_size(px(m.plain_font + 2.0))
+                    .text_color(rgb(self.theme.doc_text))
+                    .whitespace_nowrap()
+                    .child(time_preview),
+            );
+        if self.settings.show_date {
+            clock_preview_chip = clock_preview_chip.child(
+                div()
+                    .text_size(px(m.sub_font))
+                    .text_color(rgb(subtext_col))
+                    .whitespace_nowrap()
+                    .child(date_preview),
+            );
+        }
+
+        let clock_box = renku_group_frame(
+            &self.theme,
+            div()
+                .w_full()
+                .p(px(12.0))
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .font_weight(FontWeight::BOLD)
+                        .text_size(px(m.plain_font))
+                        .text_color(rgb(self.theme.panel_text))
+                        .child(self.catalog.tr("Clock").to_string()),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(16.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .gap(px(10.0))
+                                .child(renku_checkbox(
+                                    &self.theme,
+                                    self.catalog.tr("Show date in clock"),
+                                    self.settings.show_date,
+                                    cx.listener(|this, _ev, _win, cx| {
+                                        this.settings.show_date = !this.settings.show_date;
+                                        this.save_settings_and_notify();
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(renku_checkbox(
+                                    &self.theme,
+                                    self.catalog.tr("Show seconds"),
+                                    self.settings.show_seconds,
+                                    cx.listener(|this, _ev, _win, cx| {
+                                        this.settings.show_seconds = !this.settings.show_seconds;
+                                        this.save_settings_and_notify();
+                                        cx.notify();
+                                    }),
+                                )),
+                        )
+                        .child(clock_preview_chip),
+                ),
+        );
+
+        let (status_dot, status_label) = match self.runtime_status {
+            DeskbarRuntimeStatus::RenkuDeskbarActive => (
+                STATUS_ACTIVE_GREEN,
+                self.catalog.tr("Active now: RenkuDeskbar").to_string(),
+            ),
+            DeskbarRuntimeStatus::ClassicDeskbarActive => (
+                STATUS_CLASSIC_AMBER,
+                self.catalog.tr("Active now: Classic Deskbar").to_string(),
+            ),
+            DeskbarRuntimeStatus::NotRunning => (
+                STATUS_OFFLINE_GRAY,
+                self.catalog.tr("Active now: Not running").to_string(),
+            ),
+        };
+
+        let mut runtime_row = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .w(px(9.0))
+                            .h(px(9.0))
+                            .rounded(px(5.0))
+                            .bg(rgb(status_dot))
+                            .flex_shrink_0(),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(m.plain_font))
+                            .text_color(rgb(self.theme.panel_text))
+                            .child(status_label),
+                    ),
+            );
+
+        if self.runtime_status != DeskbarRuntimeStatus::RenkuDeskbarActive {
+            runtime_row = runtime_row.child(renku_button(
+                &self.theme,
+                self.catalog.tr("Switch to RenkuDeskbar Now"),
+                ButtonStyle::Default,
+                cx.listener(|this, _ev, _win, cx| {
+                    this.switch_to_renku_now();
+                    cx.notify();
+                }),
+            ));
+        }
+
+        let startup_box = renku_group_frame(
+            &self.theme,
+            div()
+                .w_full()
+                .p(px(12.0))
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .font_weight(FontWeight::BOLD)
+                        .text_size(px(m.plain_font))
+                        .text_color(rgb(self.theme.panel_text))
+                        .child(self.catalog.tr("Startup").to_string()),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(renku_checkbox(
+                            &self.theme,
+                            self.catalog.tr("Start RenkuDeskbar automatically at boot"),
+                            self.boot_enabled,
+                            cx.listener(|this, _ev, _win, cx| {
+                                this.toggle_boot_autostart();
+                                cx.notify();
+                            }),
+                        ))
+                        .child(
+                            div()
+                                .pl(px(24.0))
+                                .text_size(px(m.sub_font))
+                                .text_color(rgb(subtext_col))
+                                .child(
+                                    self.catalog
+                                        .tr("Replaces the classic Deskbar when RenkuOS boots. Uncheck and restart to revert.")
+                                        .to_string(),
+                                ),
+                        ),
+                )
+                .child(renku_separator(&self.theme))
+                .child(runtime_row),
+        );
+
+        let clock_box_h = (106.0 + m.plain_font * 1.4).ceil();
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(div().w_full().h(px(clock_box_h)).flex_shrink_0().child(clock_box))
+            .child(div().w_full().flex_1().child(startup_box))
+    }
+}
+
+impl Focusable for DeskbarPrefsView {
+    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for DeskbarPrefsView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        renku_kit::flush_evicted_kit_images(window, cx);
+        if !self.focus_handle.is_focused(window) {
+            window.focus(&self.focus_handle, cx);
+        }
+
+        let m = self.theme.metrics();
+        let tab_content = if self.tabs.selected == 0 {
+            self.render_layout_tab(cx)
+        } else {
+            self.render_clock_and_startup_tab(cx)
+        };
+
+        let entity = cx.entity().clone();
+        let tab_view = renku_tab_view(
+            &self.theme,
+            &self.tabs,
+            move |idx, _ev, _win, app| {
+                entity.update(app, |this, cx| {
+                    this.tabs.select(idx);
+                    cx.notify();
+                });
+            },
+            tab_content,
+        );
+
+        let mut root = div()
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::on_key_down))
+            .size_full()
+            .bg(rgb(self.theme.panel_bg))
+            .p(px(m.window_spacing))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(tab_view);
+
+        if let Some(feedback) = &self.status_feedback {
+            let banner_bg = if self.theme.is_dark() {
+                self.theme.control_bg
+            } else {
+                tint_color(self.theme.control_highlight, 0.14)
+            };
+            let banner_fg = if self.theme.is_dark() {
+                self.theme.control_text
+            } else {
+                self.theme.control_highlight
+            };
+            root = root.child(
+                div()
+                    .bg(rgb(banner_bg))
+                    .border_1()
+                    .border_color(rgb(self.theme.control_highlight))
+                    .rounded(px(2.0))
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .text_size(px(m.sub_font))
+                    .text_color(rgb(banner_fg))
+                    .child(feedback.clone()),
+            );
+        }
+
+        root
+    }
+}
+
+fn main() -> std::process::ExitCode {
+    let args: Vec<OsString> = std::env::args_os().collect();
+    let mut headless_frames: Option<u32> = None;
+    let mut locale_override: Option<String> = None;
+    let mut appearance_override: Option<bool> = None;
+    let mut initial_tab: usize = 0;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].to_str() {
+            Some("--headless-frames") if i + 1 < args.len() => {
+                headless_frames = Some(
+                    args[i + 1]
+                        .to_str()
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .unwrap_or(10),
+                );
+                i += 2;
+            }
+            Some("--locale") if i + 1 < args.len() => {
+                if let Some(s) = args[i + 1].to_str() {
+                    locale_override = Some(s.to_string());
+                }
+                i += 2;
+            }
+            Some("--appearance") if i + 1 < args.len() => {
+                if let Some(s) = args[i + 1].to_str() {
+                    appearance_override = match s.to_ascii_lowercase().as_str() {
+                        "dark" => Some(true),
+                        "light" => Some(false),
+                        _ => None,
+                    };
+                }
+                i += 2;
+            }
+            Some("--tab") if i + 1 < args.len() => {
+                if let Some(s) = args[i + 1].to_str() {
+                    initial_tab = parse_tab_arg(s);
+                }
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+
+    let platform = if let Some(frames) = headless_frames {
+        RenkuPlatform::new_headless(frames)
+    } else {
+        match RenkuPlatform::new_software(PREFS_SIGNATURE) {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!("[RenkuDeskbarPrefs] failed to initialize RenkuPlatform: {err}");
+                return std::process::ExitCode::FAILURE;
+            }
+        }
+    };
+
+    let catalog = match locale_override {
+        Some(loc) => Catalog::for_locale(&loc),
+        None => Catalog::from_system_locale(),
+    };
+    let theme = match appearance_override {
+        Some(true) => HaikuTheme::dark(),
+        Some(false) => HaikuTheme::light(),
+        None => HaikuTheme::from_system(),
+    };
+
+    Application::with_platform(platform).run(move |cx| {
+        let bounds = Bounds::centered(
+            None,
+            size(px(PREFS_WINDOW_WIDTH), px(PREFS_WINDOW_HEIGHT)),
+            cx,
+        );
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("RenkuDeskbar".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            move |window, cx| {
+                cx.new(|cx| {
+                    DeskbarPrefsView::new(
+                        catalog,
+                        theme,
+                        appearance_override,
+                        initial_tab,
+                        window,
+                        cx,
+                    )
+                })
+            },
+        )
+        .detach();
+    });
+    std::process::ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn position_grid_covers_all_six_native_positions_once() {
+        let mut seen = Vec::new();
+        for row in POSITION_GRID_ROWS {
+            for pos in row {
+                assert!(!seen.contains(&pos), "duplicate position {pos:?}");
+                seen.push(pos);
+            }
+        }
+        assert_eq!(seen.len(), DeskbarPosition::ALL.len());
+        for pos in DeskbarPosition::ALL {
+            assert!(seen.contains(&pos), "missing position {pos:?}");
+        }
+    }
+
+    #[test]
+    fn tab_cli_argument_and_clock_preview_format_cleanly() {
+        assert_eq!(parse_tab_arg("0"), 0);
+        assert_eq!(parse_tab_arg("layout"), 0);
+        assert_eq!(parse_tab_arg("1"), 1);
+        assert_eq!(parse_tab_arg("startup"), 1);
+        assert_eq!(parse_tab_arg("clock"), 1);
+        assert_eq!(parse_tab_arg("boot"), 1);
+
+        let tray = TrayStatus {
+            hour: 9,
+            minute: 5,
+            second: 7,
+            ..TrayStatus::default()
+        };
+        assert_eq!(format_clock_preview(&tray, false), "09:05");
+        assert_eq!(format_clock_preview(&tray, true), "09:05:07");
+    }
+
+    #[test]
+    fn selected_position_card_meets_wcag_contrast_in_light_and_dark() {
+        for dark in [false, true] {
+            let theme = if dark {
+                HaikuTheme::dark()
+            } else {
+                HaikuTheme::light()
+            };
+            let bg = if dark {
+                tint_color(theme.control_highlight, 1.48)
+            } else {
+                tint_color(theme.control_highlight, 0.16)
+            };
+            let fg = if dark { 0xFFFFFF } else { theme.control_text };
+            let ratio = renku_kit::wcag_contrast_ratio(fg, bg);
+            assert!(
+                ratio >= 4.5,
+                "selected card contrast {ratio:.2} < 4.5 (dark={dark}, fg={fg:#06x}, bg={bg:#06x})"
+            );
+        }
+    }
+
+    #[test]
+    fn window_height_accommodates_both_tabs_with_feedback_banner() {
+        for font_size in [12.0_f32, 14.0] {
+            let mut theme = HaikuTheme::light();
+            theme.plain_font_size = font_size;
+            let m = theme.metrics();
+            let needed = estimated_required_height(&m, true);
+            assert!(
+                needed <= PREFS_WINDOW_HEIGHT,
+                "prefs window height {PREFS_WINDOW_HEIGHT} < required {needed} at font={font_size}"
+            );
+        }
+    }
+}

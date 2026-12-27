@@ -46,3 +46,31 @@ Sep	RenkuDeskbar		9月
 Oct	RenkuDeskbar		10月
 Nov	RenkuDeskbar		11月
 Dec	RenkuDeskbar		12月
+Deskbar Preferences…	RenkuDeskbar		Deskbar 設定…
+Layout & Behavior	RenkuDeskbar		レイアウトと動作
+Clock & Startup	RenkuDeskbar		時計と起動
+Screen Position	RenkuDeskbar		画面上の位置
+Behavior	RenkuDeskbar		動作
+Show live window previews on hover	RenkuDeskbar		ホバー時にライブウィンドウプレビューを表示
+Expand vertical rail	RenkuDeskbar		縦向きバーを展開表示
+Shows all pinned and running apps in Left or Right positions.	RenkuDeskbar		左右配置時に固定および起動中のアプリをすべて表示します。
+Reset Pinned Apps	RenkuDeskbar		固定アプリを初期化
+Restore Defaults	RenkuDeskbar		初期設定に戻す
+Clock	RenkuDeskbar		時計
+Show date in clock	RenkuDeskbar		時計に日付を表示
+Show seconds	RenkuDeskbar		秒を表示
+Startup	RenkuDeskbar		起動設定
+Start RenkuDeskbar automatically at boot	RenkuDeskbar		起動時に RenkuDeskbar を自動開始
+Replaces the classic Deskbar when RenkuOS boots. Uncheck and restart to revert.	RenkuDeskbar		RenkuOS 起動時に従来の Deskbar を置き換えます。オフにして再起動すると元に戻ります。
+Active now: RenkuDeskbar	RenkuDeskbar		現在の状態: RenkuDeskbar
+Active now: Classic Deskbar	RenkuDeskbar		現在の状態: 従来の Deskbar
+Active now: Not running	RenkuDeskbar		現在の状態: 停止中
+Switch to RenkuDeskbar Now	RenkuDeskbar		今すぐ RenkuDeskbar に切替
+Pinned apps:	RenkuDeskbar		固定アプリ:
+Settings saved.	RenkuDeskbar		設定を保存しました。
+RenkuDeskbar enabled at boot.	RenkuDeskbar		起動時の RenkuDeskbar を有効にしました。
+Classic Deskbar restored for next boot.	RenkuDeskbar		次回起動時に従来の Deskbar に戻ります。
+Pinned apps restored to defaults.	RenkuDeskbar		固定アプリを初期状態に戻しました。
+Defaults restored.	RenkuDeskbar		初期設定に戻しました。
+Switched to RenkuDeskbar.	RenkuDeskbar		RenkuDeskbar に切り替えました。
+Could not launch RenkuDeskbar.	RenkuDeskbar		RenkuDeskbar を起動できませんでした。

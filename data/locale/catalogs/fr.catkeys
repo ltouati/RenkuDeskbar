@@ -46,3 +46,31 @@ Sep	RenkuDeskbar		sept.
 Oct	RenkuDeskbar		oct.
 Nov	RenkuDeskbar		nov.
 Dec	RenkuDeskbar		déc.
+Deskbar Preferences…	RenkuDeskbar		Préférences de Deskbar…
+Layout & Behavior	RenkuDeskbar		Disposition et comportement
+Clock & Startup	RenkuDeskbar		Horloge et démarrage
+Screen Position	RenkuDeskbar		Position à l’écran
+Behavior	RenkuDeskbar		Comportement
+Show live window previews on hover	RenkuDeskbar		Afficher l’aperçu des fenêtres au survol
+Expand vertical rail	RenkuDeskbar		Étendre la barre verticale
+Shows all pinned and running apps in Left or Right positions.	RenkuDeskbar		Affiche toutes les applications épinglées et ouvertes à gauche ou à droite.
+Reset Pinned Apps	RenkuDeskbar		Réinitialiser les favoris
+Restore Defaults	RenkuDeskbar		Valeurs par défaut
+Clock	RenkuDeskbar		Horloge
+Show date in clock	RenkuDeskbar		Afficher la date dans l’horloge
+Show seconds	RenkuDeskbar		Afficher les secondes
+Startup	RenkuDeskbar		Démarrage
+Start RenkuDeskbar automatically at boot	RenkuDeskbar		Démarrer RenkuDeskbar automatiquement au démarrage
+Replaces the classic Deskbar when RenkuOS boots. Uncheck and restart to revert.	RenkuDeskbar		Remplace le Deskbar classique au démarrage de RenkuOS. Décochez puis redémarrez pour revenir en arrière.
+Active now: RenkuDeskbar	RenkuDeskbar		Actif : RenkuDeskbar
+Active now: Classic Deskbar	RenkuDeskbar		Actif : Deskbar classique
+Active now: Not running	RenkuDeskbar		Actif : Arrêté
+Switch to RenkuDeskbar Now	RenkuDeskbar		Basculer vers RenkuDeskbar
+Pinned apps:	RenkuDeskbar		Épinglées :
+Settings saved.	RenkuDeskbar		Paramètres enregistrés.
+RenkuDeskbar enabled at boot.	RenkuDeskbar		RenkuDeskbar activé au démarrage.
+Classic Deskbar restored for next boot.	RenkuDeskbar		Deskbar classique rétabli au prochain démarrage.
+Pinned apps restored to defaults.	RenkuDeskbar		Applications épinglées réinitialisées.
+Defaults restored.	RenkuDeskbar		Valeurs par défaut rétablies.
+Switched to RenkuDeskbar.	RenkuDeskbar		Basculé vers RenkuDeskbar.
+Could not launch RenkuDeskbar.	RenkuDeskbar		Impossible de lancer RenkuDeskbar.

@@ -662,6 +662,7 @@ impl PopoverView {
             tr_pos,
             tr_aot,
             tr_prev,
+            tr_deskbar_prefs,
             tr_restart,
             tr_shutdown,
             pane_labels,
@@ -679,6 +680,7 @@ impl PopoverView {
             let tr_pos = st.catalog.tr("Position").to_string();
             let tr_aot = st.catalog.tr("Always on top").to_string();
             let tr_prev = st.catalog.tr("Window previews").to_string();
+            let tr_deskbar_prefs = st.catalog.tr("Deskbar Preferences…").to_string();
             let tr_restart = st.catalog.tr("Restart").to_string();
             let tr_shutdown = st.catalog.tr("Shut Down").to_string();
             let pane_labels = MenuPaneLabels {
@@ -732,6 +734,7 @@ impl PopoverView {
                 tr_pos,
                 tr_aot,
                 tr_prev,
+                tr_deskbar_prefs,
                 tr_restart,
                 tr_shutdown,
                 pane_labels,
@@ -901,6 +904,7 @@ impl PopoverView {
 
             let m_aot = self.model.clone();
             let m_prev = self.model.clone();
+            let m_prefs = self.model.clone();
             body = body
                 .child(make_toggle(
                     "db-tog-aot",
@@ -924,7 +928,49 @@ impl PopoverView {
                             cx.notify();
                         });
                     }),
-                ));
+                ))
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(1.0))
+                        .my(px(4.0))
+                        .bg(rgb(p.divider)),
+                )
+                .child(
+                    div()
+                        .id("db-open-prefs")
+                        .cursor_pointer()
+                        .w_full()
+                        .h(px(32.0))
+                        .px(px(10.0))
+                        .rounded(px(6.0))
+                        .bg(rgba(p.pill_bg_rgba))
+                        .border_1()
+                        .border_color(rgb(p.card_border))
+                        .hover(|s| s.bg(rgba(p.btn_hover_rgba)))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            cx.stop_propagation();
+                            m_prefs.update(cx, |s, cx| s.hide_popover(cx));
+                            bridge::launch_path(
+                                renku_deskbar::autostart::RENKU_DESKBAR_PREFS_PATH,
+                            );
+                        })
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(rgb(p.text))
+                                .child(SharedString::from(tr_deskbar_prefs)),
+                        )
+                        .child(
+                            img(deskbar_icon_image(DeskbarIcon::ChevronRight, 13, p.subtext))
+                                .w(px(13.0))
+                                .h(px(13.0)),
+                        ),
+                );
         } else if let Some(in_pane) = active_pane {
             let incoming_el = self.build_menu_pane(&in_pane, section, 0, true, p, &pane_labels);
             if let Some((pose, out_pane)) = slide_render {

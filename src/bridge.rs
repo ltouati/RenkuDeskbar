@@ -130,6 +130,14 @@ pub enum DeskbarIpcCommand {
     AlwaysOnTop(bool),
     AutoRaise(bool),
     AutoHide(bool),
+    ReloadSettings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeskbarRuntimeStatus {
+    RenkuDeskbarActive,
+    ClassicDeskbarActive,
+    NotRunning,
 }
 
 #[cfg_attr(not(target_os = "haiku"), allow(dead_code))]
@@ -292,6 +300,9 @@ mod sys {
         pub fn renku_db_ipc_uninstall();
         pub fn renku_db_ipc_update_state(loc: i32, expanded: u8, always_on_top: u8);
         pub fn renku_db_ipc_poll_command(out: *mut DbIpcCommandRaw) -> i32;
+        pub fn renku_db_notify_settings_changed() -> i32;
+        pub fn renku_db_runtime_status() -> i32;
+        pub fn renku_db_switch_to_renku_deskbar() -> i32;
         pub fn renku_db_replicant_tray_init(
             x: f32,
             y: f32,
@@ -901,12 +912,56 @@ pub fn poll_deskbar_ipc_command() -> Option<DeskbarIpcCommand> {
             3 => Some(DeskbarIpcCommand::AlwaysOnTop(raw.flag != 0)),
             4 => Some(DeskbarIpcCommand::AutoRaise(raw.flag != 0)),
             5 => Some(DeskbarIpcCommand::AutoHide(raw.flag != 0)),
+            6 => Some(DeskbarIpcCommand::ReloadSettings),
             _ => None,
         }
     }
     #[cfg(not(target_os = "haiku"))]
     {
         None
+    }
+}
+
+/// Broadcasts a non-blocking live settings/pins reload message to any running
+/// `RenkuDeskbar` instance (`application/x-vnd.Be-TSKB` or preview mode).
+pub fn notify_settings_changed() -> bool {
+    #[cfg(target_os = "haiku")]
+    // SAFETY: Non-blocking BRoster/BMessenger broadcast with no borrowed pointers.
+    unsafe {
+        sys::renku_db_notify_settings_changed() > 0
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        false
+    }
+}
+
+/// Queries whether `RenkuDeskbar` or classic `/system/Deskbar` is currently active.
+pub fn deskbar_runtime_status() -> DeskbarRuntimeStatus {
+    #[cfg(target_os = "haiku")]
+    // SAFETY: Stateless BRoster app_info query returning an integer status code.
+    match unsafe { sys::renku_db_runtime_status() } {
+        2 => DeskbarRuntimeStatus::RenkuDeskbarActive,
+        1 => DeskbarRuntimeStatus::ClassicDeskbarActive,
+        _ => DeskbarRuntimeStatus::NotRunning,
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        DeskbarRuntimeStatus::RenkuDeskbarActive
+    }
+}
+
+/// Launches `/boot/system/apps/RenkuDeskbar --replace` via `BRoster::Launch`
+/// so a user currently on classic Deskbar can switch immediately.
+pub fn switch_to_renku_deskbar() -> bool {
+    #[cfg(target_os = "haiku")]
+    // SAFETY: Stateless BRoster launch of fixed system RenkuDeskbar path with `--replace`.
+    unsafe {
+        sys::renku_db_switch_to_renku_deskbar() == 0
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        true
     }
 }
 

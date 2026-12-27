@@ -55,6 +55,8 @@ jobs:
           done
           for f in \
             src/bin/renku_deskbar/main.rs \
+            src/bin/renku_deskbar_prefs/main.rs \
+            src/autostart.rs \
             src/position.rs \
             src/pinned.rs \
             src/preview.rs \
@@ -68,7 +70,9 @@ jobs:
           bash -n scripts/build-hpkg.sh
           test -f packaging/PackageInfo.in
           test -f packaging/RenkuDeskbar.rdef
+          test -f packaging/RenkuDeskbarPrefs.rdef
           grep -q 'application/x-vnd.RenkuOS-Deskbar' packaging/RenkuDeskbar.rdef
+          grep -q 'application/x-vnd.RenkuOS-DeskbarPrefs' packaging/RenkuDeskbarPrefs.rdef
           for f in data/locale/catalogs/*.catkeys; do
             echo "Checking $f"
             head -n 1 "$f" | grep -q "x-vnd.RenkuOS-Deskbar"
