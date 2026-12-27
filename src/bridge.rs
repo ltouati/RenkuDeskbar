@@ -163,28 +163,6 @@ mod sys {
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
-    pub struct DbTrayStatusRaw {
-        pub wifi_connected: u8,
-        pub wifi_signal: u8,
-        pub bluetooth_enabled: u8,
-        pub audio_available: u8,
-        pub audio_muted: u8,
-        pub audio_volume: f32,
-        pub battery_present: u8,
-        pub battery_percent: u8,
-        pub battery_charging: u8,
-        pub unread_notifications: u32,
-        pub hour: u8,
-        pub minute: u8,
-        pub second: u8,
-        pub weekday_sun0: u8,
-        pub day: u8,
-        pub month: u8,
-        pub is_dark: u8,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy, Default)]
     pub struct DbIpcCommandRaw {
         pub kind: i32,
         pub value: i32,
@@ -235,8 +213,8 @@ mod sys {
             sig: *const c_char,
             dim: u32,
             out_bgra: *mut u8,
+            out_cap: u32,
         ) -> i32;
-        pub fn renku_db_query_tray_status(out: *mut DbTrayStatusRaw) -> i32;
         pub fn renku_db_query_local_clock(
             out_hour: *mut u8,
             out_minute: *mut u8,
@@ -250,6 +228,7 @@ mod sys {
         pub fn renku_db_watcher_take_events() -> u32;
         pub fn renku_db_watcher_stop() -> i32;
         pub fn renku_db_ipc_install(initial_loc: i32, expanded: u8, always_on_top: u8) -> i32;
+        pub fn renku_db_ipc_uninstall();
         pub fn renku_db_ipc_update_state(loc: i32, expanded: u8, always_on_top: u8);
         pub fn renku_db_ipc_poll_command(out: *mut DbIpcCommandRaw) -> i32;
         pub fn renku_db_replicant_tray_init(
@@ -386,11 +365,12 @@ pub fn list_team_windows(team_ids: &[i32]) -> Vec<TeamWindowInfo> {
     }
     #[cfg(target_os = "haiku")]
     {
+        let team_len = i32::try_from(team_ids.len()).unwrap_or(i32::MAX);
         let mut raw = vec![unsafe { std::mem::zeroed::<sys::DbWindowRaw>() }; 32];
         let n = unsafe {
             sys::renku_db_list_team_windows(
                 team_ids.as_ptr(),
-                team_ids.len() as i32,
+                team_len,
                 raw.as_mut_ptr(),
                 raw.len() as i32,
             )
@@ -418,12 +398,36 @@ pub fn list_team_windows(team_ids: &[i32]) -> Vec<TeamWindowInfo> {
     }
 }
 
+/// Validates C++ preview output dimensions against `cap` and `MAX_PREVIEW_DIM`
+/// using checked arithmetic.
+pub fn validated_preview_byte_len(out_w: i32, out_h: i32, cap: usize) -> Option<usize> {
+    const MAX_PREVIEW_DIM: i32 = 2048;
+    if out_w <= 0 || out_h <= 0 || out_w > MAX_PREVIEW_DIM || out_h > MAX_PREVIEW_DIM {
+        return None;
+    }
+    let used = (out_w as usize)
+        .checked_mul(out_h as usize)?
+        .checked_mul(4)?;
+    (used <= cap).then_some(used)
+}
+
+/// Sanitizes native replicant tray float dimensions so non-finite or huge values
+/// from external replicants cannot corrupt `set_window_frame`.
+pub fn sanitize_tray_dim(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 4096.0)
+    } else {
+        0.0
+    }
+}
+
 pub fn capture_window_preview(token: i32, max_w: u32, max_h: u32) -> Option<CapturedWindowPreview> {
     #[cfg(target_os = "haiku")]
     {
         let mw = max_w.clamp(32, 640);
         let mh = max_h.clamp(32, 420);
         let cap = (mw as usize).checked_mul(mh as usize)?.checked_mul(4)?;
+        let cap_i32 = i32::try_from(cap).ok()?;
         let mut bgra = vec![0u8; cap];
         let (mut out_w, mut out_h) = (0i32, 0i32);
         let rc = unsafe {
@@ -432,15 +436,15 @@ pub fn capture_window_preview(token: i32, max_w: u32, max_h: u32) -> Option<Capt
                 mw as i32,
                 mh as i32,
                 bgra.as_mut_ptr(),
-                cap as i32,
+                cap_i32,
                 &mut out_w,
                 &mut out_h,
             )
         };
-        if rc != 0 || out_w <= 0 || out_h <= 0 {
+        if rc != 0 {
             return None;
         }
-        let used = (out_w as usize) * (out_h as usize) * 4;
+        let used = validated_preview_byte_len(out_w, out_h, cap)?;
         bgra.truncate(used);
         Some(CapturedWindowPreview {
             width: out_w as u32,
@@ -563,9 +567,11 @@ pub fn load_app_icon_bgra(path: &str, signature: &str, dim: u32) -> Option<Vec<u
     {
         let cp = std::ffi::CString::new(path).ok()?;
         let cs = std::ffi::CString::new(signature).ok()?;
-        let mut out = vec![0u8; (d as usize) * (d as usize) * 4];
+        let byte_len = (d as usize).checked_mul(d as usize)?.checked_mul(4)?;
+        let out_cap = u32::try_from(byte_len).ok()?;
+        let mut out = vec![0u8; byte_len];
         let rc = unsafe {
-            sys::renku_db_load_icon_bgra(cp.as_ptr(), cs.as_ptr(), d, out.as_mut_ptr())
+            sys::renku_db_load_icon_bgra(cp.as_ptr(), cs.as_ptr(), d, out.as_mut_ptr(), out_cap)
         };
         if rc == 0 {
             return Some(out);
@@ -576,39 +582,6 @@ pub fn load_app_icon_bgra(path: &str, signature: &str, dim: u32) -> Option<Vec<u
     {
         let _ = (path, signature, d);
         None
-    }
-}
-
-pub fn query_tray_status() -> TrayStatus {
-    #[cfg(target_os = "haiku")]
-    {
-        let mut raw = sys::DbTrayStatusRaw::default();
-        unsafe {
-            let _ = sys::renku_db_query_tray_status(&mut raw);
-        }
-        TrayStatus {
-            wifi_connected: raw.wifi_connected != 0,
-            wifi_signal: raw.wifi_signal,
-            bluetooth_enabled: raw.bluetooth_enabled != 0,
-            audio_available: raw.audio_available != 0,
-            audio_muted: raw.audio_muted != 0,
-            audio_volume: raw.audio_volume,
-            battery_present: raw.battery_present != 0,
-            battery_percent: raw.battery_percent,
-            battery_charging: raw.battery_charging != 0,
-            unread_notifications: raw.unread_notifications,
-            hour: raw.hour,
-            minute: raw.minute,
-            second: raw.second,
-            weekday_sun0: raw.weekday_sun0,
-            day: raw.day,
-            month: raw.month,
-            is_dark: raw.is_dark != 0,
-        }
-    }
-    #[cfg(not(target_os = "haiku"))]
-    {
-        TrayStatus::default()
     }
 }
 
@@ -675,6 +648,13 @@ pub fn install_deskbar_ipc(position: DeskbarPosition, expanded: bool, always_on_
     }
     #[cfg(not(target_os = "haiku"))]
     let _ = (position, expanded, always_on_top);
+}
+
+pub fn uninstall_deskbar_ipc() {
+    #[cfg(target_os = "haiku")]
+    unsafe {
+        sys::renku_db_ipc_uninstall();
+    }
 }
 
 pub fn update_deskbar_ipc_state(position: DeskbarPosition, expanded: bool, always_on_top: bool) {
@@ -811,8 +791,8 @@ pub fn query_replicant_tray_metrics() -> crate::replicants::ReplicantTrayMetrics
         }
         crate::replicants::ReplicantTrayMetrics {
             count,
-            content_w: w,
-            content_h: h,
+            content_w: sanitize_tray_dim(w),
+            content_h: sanitize_tray_dim(h),
         }
     }
     #[cfg(not(target_os = "haiku"))]
@@ -824,6 +804,21 @@ pub fn query_replicant_tray_metrics() -> crate::replicants::ReplicantTrayMetrics
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_byte_len_and_tray_dim_sanitizers_reject_invalid_values() {
+        assert_eq!(validated_preview_byte_len(100, 50, 100 * 50 * 4), Some(20_000));
+        assert_eq!(validated_preview_byte_len(100, 50, 19_999), None);
+        assert_eq!(validated_preview_byte_len(0, 50, 100_000), None);
+        assert_eq!(validated_preview_byte_len(-4, 50, 100_000), None);
+        assert_eq!(validated_preview_byte_len(i32::MAX, i32::MAX, usize::MAX), None);
+
+        assert_eq!(sanitize_tray_dim(f32::NAN), 0.0);
+        assert_eq!(sanitize_tray_dim(f32::INFINITY), 0.0);
+        assert_eq!(sanitize_tray_dim(-12.0), 0.0);
+        assert_eq!(sanitize_tray_dim(99999.0), 4096.0);
+        assert_eq!(sanitize_tray_dim(187.5), 187.5);
+    }
 
     #[test]
     fn tray_visual_equality_ignores_hidden_seconds_and_sub_bucket_jitter() {

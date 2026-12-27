@@ -61,7 +61,8 @@ jobs:
             src/menu.rs \
             src/icons.rs \
             src/i18n.rs \
-            src/instance.rs; do
+            src/instance.rs \
+            src/replicants.rs; do
             grep -q '^#!\[forbid(unsafe_code)\]' "$f" || { echo "Missing forbid(unsafe_code): $f"; exit 1; }
           done
           bash -n scripts/build-hpkg.sh

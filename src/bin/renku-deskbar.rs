@@ -11,7 +11,7 @@
 //!   with golden active-window tab, hover close `×`, click-to-focus, `New Window`,
 //!   and `Pin`/`Unpin`
 //! - Native RenkuOS App Menu, Spotlight, Mission Control, Control Center,
-//!   Notification Center, and event-driven live System Tray
+//!   Notification Center, and native Haiku BShelf replicant tray
 
 #![forbid(unsafe_code)]
 
@@ -20,8 +20,8 @@ use gpui::{
     AnyWindowHandle, App, AppContext, Application, Bounds, Context, Entity, FocusHandle,
     ImageSource, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, ParentElement, Render, RenderImage, ScrollDelta, ScrollEvent, SharedString,
-    StatefulInteractiveElement, Styled, Window, WindowBounds, WindowKind, WindowOptions, div, img,
-    point, px, rgb, rgba, size,
+    StatefulInteractiveElement, Styled, Subscription, Window, WindowBounds, WindowKind,
+    WindowOptions, div, img, point, px, rgb, rgba, size,
 };
 use gpui_renku::{RenkuPlatform, WindowFlags};
 use image::{Frame, RgbaImage};
@@ -52,8 +52,7 @@ use renku_deskbar::replicants::{
     compute_tray_frame_horizontal, compute_tray_frame_vertical, vertical_status_tray_height,
 };
 use smallvec::smallvec;
-use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -65,6 +64,7 @@ const DRAG_THRESHOLD_PX: f32 = 10.0;
 const MENU_PANE_WIDTH: f32 = 302.0;
 const VISIBLE_MENU_ROOT_ROWS: usize = 11;
 const VISIBLE_MENU_FOLDER_ROWS: usize = 10;
+const MAX_APP_ICON_CACHE: usize = 256;
 
 #[derive(Clone, Copy)]
 struct Palette {
@@ -216,6 +216,75 @@ fn bgra_to_render_image(width: u32, height: u32, bgra: Vec<u8>) -> Option<Arc<Re
     Some(Arc::new(RenderImage::new(smallvec![Frame::new(img)])))
 }
 
+/// Renders a crisp rounded initial badge when an application lacks a Tracker HVIF icon
+/// (shared across both horizontal and vertical Deskbar modes).
+fn render_app_fallback_badge(name: &str, dim: f32) -> gpui::AnyElement {
+    let ch = name
+        .chars()
+        .next()
+        .unwrap_or('A')
+        .to_ascii_uppercase();
+    div()
+        .w(px(dim))
+        .h(px(dim))
+        .rounded(px(5.0))
+        .bg(rgb(RENKU_BLUE_HEX))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px((dim * 0.48).max(11.0)))
+        .text_color(rgb(0xFFFFFF))
+        .child(SharedString::from(ch.to_string()))
+        .into_any_element()
+}
+
+/// Bounded FIFO cache for loaded app icons (`<= max_entries`), refusing to
+/// cache missing (`None`) icons permanently so newly installed/mounted apps
+/// render their icons cleanly once available.
+struct BoundedIconCache {
+    max_entries: usize,
+    map: HashMap<String, Arc<RenderImage>>,
+    order: VecDeque<String>,
+}
+
+impl BoundedIconCache {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            map: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<Arc<RenderImage>> {
+        self.map.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: String, value: Arc<RenderImage>) {
+        if key.is_empty() {
+            return;
+        }
+        if let Some(slot) = self.map.get_mut(&key) {
+            *slot = value;
+            return;
+        }
+        while self.map.len() >= self.max_entries {
+            if let Some(oldest) = self.order.pop_front() {
+                self.map.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, value);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+}
+
 #[derive(Clone)]
 struct PreviewWindowCard {
     info: TeamWindowInfo,
@@ -303,7 +372,6 @@ fn parse_open_menu_arg(arg: &str) -> Option<(MenuSection, Vec<String>)> {
 
 #[derive(Clone)]
 struct PinDragState {
-    from_idx: usize,
     start_x: f32,
     start_y: f32,
     active: bool,
@@ -313,12 +381,13 @@ struct PinDragState {
     team_ids: Vec<i32>,
 }
 
-struct SharedState {
+/// Single GPUI-owned authoritative state model for both Window 0 (Deskbar) and
+/// Window 1 (Floating Popover), eliminating `Rc<RefCell<...>>` and guaranteeing
+/// every state mutation notifies observing views automatically.
+struct DeskbarModel {
     platform: Rc<RenkuPlatform>,
-    bar_handle: AnyWindowHandle,
-    popover_handle: AnyWindowHandle,
-    bar_entity: Option<Entity<DeskbarView>>,
-    popover_entity: Option<Entity<PopoverView>>,
+    bar_handle: Option<AnyWindowHandle>,
+    popover_handle: Option<AnyWindowHandle>,
     settings: DeskbarSettings,
     settings_path: std::path::PathBuf,
     pinned_store: PinnedStore,
@@ -334,7 +403,7 @@ struct SharedState {
     last_tray_config: Option<(ScreenRect, bool, u32, u32, bool)>,
     force_dark: Option<bool>,
     catalog: Catalog,
-    icon_cache: HashMap<String, Option<Arc<RenderImage>>>,
+    icon_cache: BoundedIconCache,
     stale_preview_images: Vec<Arc<RenderImage>>,
     menu_apps: Vec<MenuAppEntry>,
     menu_prefs: Vec<MenuAppEntry>,
@@ -349,7 +418,7 @@ struct SharedState {
     last_apps_refresh: Instant,
 }
 
-impl SharedState {
+impl DeskbarModel {
     fn palette(&self) -> Palette {
         let dark = self.force_dark.unwrap_or(self.tray.is_dark);
         Palette::for_mode(dark)
@@ -361,13 +430,16 @@ impl SharedState {
         } else {
             path.to_string()
         };
+        if key.is_empty() {
+            return None;
+        }
         if let Some(cached) = self.icon_cache.get(&key) {
-            return cached.clone();
+            return Some(cached);
         }
         let img = bridge::load_app_icon_bgra(path, signature, 32)
-            .and_then(|bytes| bgra_to_render_image(32, 32, bytes));
+            .and_then(|bytes| bgra_to_render_image(32, 32, bytes))?;
         self.icon_cache.insert(key, img.clone());
-        img
+        Some(img)
     }
 
     fn recompute_bar_frame(&mut self) -> bool {
@@ -385,13 +457,15 @@ impl SharedState {
             || (next_rect.h - self.bar_rect.h).abs() >= 1.0;
         if moved {
             self.bar_rect = next_rect;
-            self.platform.set_window_frame(
-                self.bar_handle,
-                next_rect.x,
-                next_rect.y,
-                next_rect.w.round() as u32,
-                next_rect.h.round() as u32,
-            );
+            if let Some(bar_handle) = self.bar_handle {
+                self.platform.set_window_frame(
+                    bar_handle,
+                    next_rect.x,
+                    next_rect.y,
+                    next_rect.w.round() as u32,
+                    next_rect.h.round() as u32,
+                );
+            }
         }
         moved
     }
@@ -441,13 +515,14 @@ impl SharedState {
         }
     }
 
-    fn refresh_screen_if_changed(&mut self, cx: &mut App) -> bool {
+    fn refresh_screen_if_changed(&mut self, cx: &mut Context<Self>) -> bool {
         let next = bridge::query_screen();
         let changed = (next.bounds.w - self.screen.bounds.w).abs() >= 1.0
             || (next.bounds.h - self.screen.bounds.h).abs() >= 1.0;
         if !changed {
             return false;
         }
+        self.pin_drag = None;
         self.screen = next;
         self.hide_popover(cx);
         self.recompute_bar_frame();
@@ -545,11 +620,7 @@ impl SharedState {
         }
     }
 
-    fn prepare_menu_pane(
-        &mut self,
-        snapshot: &MenuPaneSnapshot,
-        pinned_paths: &[String],
-    ) -> PreparedMenuPane {
+    fn prepare_menu_pane(&mut self, snapshot: &MenuPaneSnapshot) -> PreparedMenuPane {
         let visible_rows = if snapshot.folder_title.is_some() {
             VISIBLE_MENU_FOLDER_ROWS
         } else {
@@ -564,8 +635,12 @@ impl SharedState {
             .skip(scroll_offset)
             .take(visible_rows)
             .map(|e| {
-                let ic = self.icon_for(&e.path, "");
-                let is_pin = !e.is_folder && pinned_paths.iter().any(|pp| pp == &e.path);
+                let ic = if e.is_folder {
+                    None
+                } else {
+                    self.icon_for(&e.path, "")
+                };
+                let is_pin = !e.is_folder && self.is_menu_entry_pinned(e);
                 (e.clone(), ic, is_pin)
             })
             .collect();
@@ -579,12 +654,23 @@ impl SharedState {
         }
     }
 
+    fn is_menu_entry_pinned(&self, entry: &MenuAppEntry) -> bool {
+        if self.pinned_store.is_pinned("", &entry.path) {
+            return true;
+        }
+        // Fallback: match by display name when an overlay link resolves to a different path
+        self.pinned_store
+            .apps()
+            .iter()
+            .any(|a| !a.display_name.is_empty() && a.display_name.eq_ignore_ascii_case(&entry.name))
+    }
+
     fn open_menu_folder(
         &mut self,
         section: MenuSection,
         folder_name: String,
         frozen_progress: Option<f32>,
-        cx: &mut App,
+        cx: &mut Context<Self>,
     ) {
         let outgoing = self.snapshot_active_menu_pane(section);
         self.menu_nav.enter_folder(folder_name);
@@ -594,10 +680,10 @@ impl SharedState {
             outgoing,
             frozen_progress,
         });
-        self.notify_popover(cx);
+        cx.notify();
     }
 
-    fn close_menu_folder(&mut self, section: MenuSection, cx: &mut App) -> bool {
+    fn close_menu_folder(&mut self, section: MenuSection, cx: &mut Context<Self>) -> bool {
         if self.menu_nav.is_at_root() {
             return false;
         }
@@ -609,7 +695,7 @@ impl SharedState {
             outgoing,
             frozen_progress: None,
         });
-        self.notify_popover(cx);
+        cx.notify();
         true
     }
 
@@ -621,7 +707,21 @@ impl SharedState {
         let _ = self.settings.save(&self.settings_path);
     }
 
-    fn set_position(&mut self, pos: DeskbarPosition, expanded: bool, cx: &mut App) {
+    /// Persists pinned-app changes, refreshes running/pinned reconciliation,
+    /// optionally dismisses any open popover, and notifies BOTH Deskbar and
+    /// Popover views cleanly (fixing DB-H3).
+    fn commit_pin_mutation(&mut self, close_popover: bool, cx: &mut Context<Self>) {
+        self.save_pins();
+        self.refresh_teams();
+        if close_popover {
+            let _ = self.hover_ctrl.dismiss();
+            self.hide_popover(cx);
+        }
+        cx.notify();
+    }
+
+    fn set_position(&mut self, pos: DeskbarPosition, expanded: bool, cx: &mut Context<Self>) {
+        self.pin_drag = None;
         self.settings.position = pos;
         self.settings.expanded = expanded;
         self.save_settings();
@@ -638,27 +738,50 @@ impl SharedState {
             self.replicants.content_h,
         );
         self.bar_rect = rect;
-        self.platform.set_window_frame(
-            self.bar_handle,
-            rect.x,
-            rect.y,
-            rect.w.round() as u32,
-            rect.h.round() as u32,
-        );
+        if let Some(bar_handle) = self.bar_handle {
+            self.platform.set_window_frame(
+                bar_handle,
+                rect.x,
+                rect.y,
+                rect.w.round() as u32,
+                rect.h.round() as u32,
+            );
+        }
         self.last_tray_config = None;
         self.sync_replicant_tray();
-        self.notify_both(cx);
+        cx.notify();
     }
 
-    fn set_always_on_top(&mut self, on_top: bool, cx: &mut App) {
+    fn set_always_on_top(&mut self, on_top: bool, cx: &mut Context<Self>) {
         self.settings.always_on_top = on_top;
         self.save_settings();
         bridge::update_deskbar_ipc_state(self.settings.position, self.settings.expanded, on_top);
-        self.platform.set_window_always_on_top(self.bar_handle, on_top);
-        self.notify_both(cx);
+        if let Some(bar_handle) = self.bar_handle {
+            self.platform.set_window_always_on_top(bar_handle, on_top);
+        }
+        cx.notify();
     }
 
-    fn open_preview_popover(&mut self, anchor: PreviewAnchor, cx: &mut App) {
+    fn show_popover_at(&mut self, pop_rect: ScreenRect, cx: &mut Context<Self>) {
+        let Some(pop_handle) = self.popover_handle else {
+            return;
+        };
+        self.popover_rect = Some(pop_rect);
+        self.platform.set_window_frame(
+            pop_handle,
+            pop_rect.x,
+            pop_rect.y,
+            pop_rect.w.round() as u32,
+            pop_rect.h.round() as u32,
+        );
+        self.platform.set_window_visible(pop_handle, true);
+        cx.notify();
+    }
+
+    fn open_preview_popover(&mut self, anchor: PreviewAnchor, cx: &mut Context<Self>) {
+        if self.popover_handle.is_none() {
+            return;
+        }
         bridge::keep_window_previews(true);
         let wins = bridge::list_team_windows(&anchor.team_ids);
         let mut cards = Vec::with_capacity(wins.len().min(MAX_PREVIEW_CARDS));
@@ -684,21 +807,61 @@ impl SharedState {
             anchor,
             windows: cards,
         });
-        self.popover_rect = Some(pop_rect);
-        self.platform.set_window_frame(
-            self.popover_handle,
-            pop_rect.x,
-            pop_rect.y,
-            pop_rect.w.round() as u32,
-            pop_rect.h.round() as u32,
-        );
-        self.platform.set_window_visible(self.popover_handle, true);
-        self.notify_popover(cx);
+        self.show_popover_at(pop_rect, cx);
     }
 
-    fn toggle_renku_menu(&mut self, anchor_local: ScreenRect, cx: &mut App) {
+    /// Closes a window from the preview popover and optimistically removes its
+    /// card immediately instead of re-querying `0 ms` later before `app_server`
+    /// tears down the window (DB-H11).
+    fn close_preview_window_card(&mut self, token: i32, cx: &mut Context<Self>) {
+        bridge::close_window(token);
+        let mut remaining_rect: Option<ScreenRect> = None;
+        let mut should_hide = false;
+        if let PopoverMode::WindowPreview(content) = &mut self.popover {
+            let mut removed_imgs = Vec::new();
+            content.windows.retain_mut(|card| {
+                if card.info.token == token {
+                    if let Some(img) = card.thumbnail.take() {
+                        removed_imgs.push(img);
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+            self.stale_preview_images.extend(removed_imgs);
+            if content.windows.is_empty() {
+                should_hide = true;
+            } else {
+                let (pw, ph) =
+                    compute_preview_popover_size(content.windows.len(), self.screen.bounds.w);
+                remaining_rect = Some(compute_popover_rect(
+                    self.screen.bounds,
+                    self.bar_rect,
+                    self.settings.position,
+                    content.anchor.anchor_local,
+                    pw,
+                    ph,
+                ));
+            }
+        }
+        if should_hide {
+            let _ = self.hover_ctrl.dismiss();
+            self.hide_popover(cx);
+        } else if let Some(rect) = remaining_rect {
+            self.show_popover_at(rect, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn toggle_renku_menu(&mut self, anchor_local: ScreenRect, cx: &mut Context<Self>) {
+        self.pin_drag = None;
         if matches!(self.popover, PopoverMode::RenkuMenu { .. }) {
             self.hide_popover(cx);
+            return;
+        }
+        if self.popover_handle.is_none() {
             return;
         }
         let _ = self.hover_ctrl.dismiss();
@@ -718,19 +881,14 @@ impl SharedState {
             section: MenuSection::Applications,
             anchor_local,
         };
-        self.popover_rect = Some(pop_rect);
-        self.platform.set_window_frame(
-            self.popover_handle,
-            pop_rect.x,
-            pop_rect.y,
-            pop_rect.w.round() as u32,
-            pop_rect.h.round() as u32,
-        );
-        self.platform.set_window_visible(self.popover_handle, true);
-        self.notify_both(cx);
+        self.show_popover_at(pop_rect, cx);
     }
 
-    fn open_context_menu(&mut self, target: ContextMenuTarget, cx: &mut App) {
+    fn open_context_menu(&mut self, target: ContextMenuTarget, cx: &mut Context<Self>) {
+        self.pin_drag = None;
+        if self.popover_handle.is_none() {
+            return;
+        }
         let _ = self.hover_ctrl.dismiss();
         self.stash_preview_thumbnails();
         let rows = 3 + usize::from(target.is_pinned) * 2 + usize::from(target.running);
@@ -744,52 +902,41 @@ impl SharedState {
             pw,
             ph,
         );
-        let was_menu = matches!(self.popover, PopoverMode::RenkuMenu { .. });
         self.popover = PopoverMode::AppContext(target);
-        self.popover_rect = Some(pop_rect);
-        self.platform.set_window_frame(
-            self.popover_handle,
-            pop_rect.x,
-            pop_rect.y,
-            pop_rect.w.round() as u32,
-            pop_rect.h.round() as u32,
-        );
-        self.platform.set_window_visible(self.popover_handle, true);
-        if was_menu {
-            self.notify_both(cx);
-        } else {
-            self.notify_popover(cx);
-        }
+        self.show_popover_at(pop_rect, cx);
     }
 
-    fn hide_popover(&mut self, cx: &mut App) {
+    fn hide_popover(&mut self, cx: &mut Context<Self>) {
         if matches!(self.popover, PopoverMode::Hidden) {
             return;
         }
-        let was_menu = matches!(self.popover, PopoverMode::RenkuMenu { .. });
         self.stash_preview_thumbnails();
         self.reset_menu_navigation();
         self.popover = PopoverMode::Hidden;
         self.popover_rect = None;
         self.manual_preview_lock = false;
-        self.platform.set_window_visible(self.popover_handle, false);
-        if was_menu {
-            self.notify_bar(cx);
+        if let Some(pop_handle) = self.popover_handle {
+            self.platform.set_window_visible(pop_handle, false);
         }
+        cx.notify();
     }
 
     /// Cancels hover previews and hides any open Deskbar popover before
     /// launching a companion RenkuOS shell overlay so popovers never occlude
     /// Mission Control, Spotlight, Control Center, or Notification Center.
-    fn launch_shell_overlay(&mut self, app: ShellApp, cx: &mut App) {
+    fn launch_shell_overlay(&mut self, app: ShellApp, cx: &mut Context<Self>) {
         let _ = self.hover_ctrl.dismiss();
         self.hide_popover(cx);
         let _ = bridge::launch_shell_app(app.binary_name(), app.signature());
     }
 
-    fn activate_or_launch_app(&mut self, path: &str, sig: &str, team_ids: &[i32], cx: &mut App) {
-        // Focus or launch the target application BEFORE tearing down popovers
-        // so widget clicks feel immediate.
+    fn activate_or_launch_app(
+        &mut self,
+        path: &str,
+        sig: &str,
+        team_ids: &[i32],
+        cx: &mut Context<Self>,
+    ) {
         let mut handled = false;
         if !team_ids.is_empty() {
             let wins = bridge::list_team_windows(team_ids);
@@ -808,8 +955,11 @@ impl SharedState {
         self.hide_popover(cx);
     }
 
-    fn handle_dropped_paths(&mut self, cx: &mut App) {
-        let paths = self.platform.poll_dropped_paths(self.bar_handle);
+    fn handle_dropped_paths(&mut self, cx: &mut Context<Self>) {
+        let Some(bar_handle) = self.bar_handle else {
+            return;
+        };
+        let paths = self.platform.poll_dropped_paths(bar_handle);
         if paths.is_empty() {
             return;
         }
@@ -826,41 +976,169 @@ impl SharedState {
             }
         }
         if added {
-            self.save_pins();
-            self.refresh_teams();
-            self.notify_bar(cx);
+            self.commit_pin_mutation(false, cx);
         }
     }
 
-    fn notify_bar(&self, cx: &mut App) {
-        if let Some(bar) = &self.bar_entity {
-            cx.update_entity(bar, |_, cx| cx.notify());
-        }
-    }
+    fn tick(&mut self, cx: &mut Context<Self>) -> u64 {
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_tick);
+        self.last_tick = now;
 
-    fn notify_popover(&self, cx: &mut App) {
-        if let Some(pop) = &self.popover_entity {
-            cx.update_entity(pop, |_, cx| cx.notify());
-        }
-    }
+        // 1. Drain Tracker drag-and-drop pinning paths
+        self.handle_dropped_paths(cx);
 
-    fn notify_both(&self, cx: &mut App) {
-        self.notify_bar(cx);
-        if self.is_popover_open() {
-            self.notify_popover(cx);
+        // 2. Drain coalesced BDeskbar IPC commands
+        while let Some(cmd) = bridge::poll_deskbar_ipc_command() {
+            match cmd {
+                DeskbarIpcCommand::SetLocation { position, expanded } => {
+                    self.set_position(position, expanded, cx);
+                }
+                DeskbarIpcCommand::Expand(exp) => {
+                    let pos = self.settings.position;
+                    self.set_position(pos, exp, cx);
+                }
+                DeskbarIpcCommand::AlwaysOnTop(on_top) => {
+                    self.set_always_on_top(on_top, cx);
+                }
+                DeskbarIpcCommand::AutoRaise(v) => {
+                    self.settings.auto_raise = v;
+                    self.save_settings();
+                }
+                DeskbarIpcCommand::AutoHide(v) => {
+                    self.settings.auto_hide = v;
+                    self.save_settings();
+                }
+            }
+        }
+
+        // 3. Global pointer evaluation (ONLY while popover open or hover pending)
+        let pointer_active = self.is_popover_open() || self.hover_ctrl.is_busy();
+        if pointer_active {
+            if let Some(bar_handle) = self.bar_handle
+                && let Some((mx, my, buttons)) = self.platform.query_mouse_screen(bar_handle)
+            {
+                let prev_buttons = self.last_mouse_buttons;
+                self.last_mouse_buttons = buttons;
+                let preview_anchor = if self.manual_preview_lock {
+                    None
+                } else {
+                    self.active_preview_anchor_screen()
+                };
+                let action = evaluate_global_pointer(
+                    mx,
+                    my,
+                    buttons,
+                    prev_buttons,
+                    self.bar_rect,
+                    self.popover_rect,
+                    preview_anchor,
+                    self.settings.position,
+                );
+                match action {
+                    PointerPopoverAction::DismissNow => {
+                        let _ = self.hover_ctrl.dismiss();
+                        self.hide_popover(cx);
+                    }
+                    PointerPopoverAction::StartCloseGrace => {
+                        self.hover_ctrl.on_icon_leave();
+                        self.hover_ctrl.on_popover_hover(false);
+                    }
+                    PointerPopoverAction::KeepOpen => {
+                        let in_pop = self
+                            .popover_rect
+                            .is_some_and(|p| rect_contains(p, mx, my));
+                        if in_pop {
+                            self.hover_ctrl.on_popover_hover(true);
+                        } else {
+                            self.hover_ctrl.on_popover_hover(false);
+                            self.hover_ctrl.on_icon_hover_alive();
+                        }
+                    }
+                    PointerPopoverAction::None => {}
+                }
+            }
+        } else {
+            self.last_mouse_buttons = 0;
+        }
+
+        // 4. Advance Concept C roll-over preview debounce / close grace
+        match self.hover_ctrl.tick(dt) {
+            HoverTransition::Open(anchor) => {
+                if self.settings.show_window_previews
+                    && !matches!(
+                        self.popover,
+                        PopoverMode::RenkuMenu { .. } | PopoverMode::AppContext(_)
+                    )
+                {
+                    self.open_preview_popover(anchor, cx);
+                }
+            }
+            HoverTransition::Close => {
+                if matches!(self.popover, PopoverMode::WindowPreview(_)) {
+                    self.hide_popover(cx);
+                }
+            }
+            HoverTransition::NoChange => {}
+        }
+
+        // 5. Event-driven OS watcher updates + screen changes + native replicants + zero-IPC clock
+        bridge::check_slide_hide_watchdog();
+        let ev = bridge::take_watcher_events();
+        let mut bar_dirty = false;
+        if (ev & bridge::EV_TRAY_CLICK) != 0
+            && (self.is_popover_open() || self.hover_ctrl.is_busy())
+        {
+            let _ = self.hover_ctrl.dismiss();
+            self.hide_popover(cx);
+        }
+        if (ev & bridge::EV_SCREEN_CHANGED) != 0 && self.refresh_screen_if_changed(cx) {
+            bar_dirty = true;
+        }
+        if (ev & bridge::EV_REPLICANTS) != 0 && self.refresh_replicants() {
+            bar_dirty = true;
+        }
+        if (ev & bridge::EV_APPS) != 0
+            || now.duration_since(self.last_apps_refresh) >= Duration::from_secs(2)
+        {
+            self.last_apps_refresh = now;
+            if self.refresh_teams() {
+                bar_dirty = true;
+            }
+        }
+        if now.duration_since(self.last_clock_refresh) >= Duration::from_secs(1) {
+            self.last_clock_refresh = now;
+            if self.refresh_screen_if_changed(cx) {
+                bar_dirty = true;
+            }
+            if self.refresh_clock_only() {
+                bar_dirty = true;
+            }
+        }
+        if bar_dirty {
+            cx.notify();
+        }
+
+        if self.is_popover_open() || self.hover_ctrl.is_busy() {
+            40u64
+        } else {
+            250u64
         }
     }
 }
 
 struct DeskbarView {
-    shared: Rc<RefCell<SharedState>>,
+    model: Entity<DeskbarModel>,
     focus_handle: FocusHandle,
+    _sub: Subscription,
 }
 
 impl DeskbarView {
-    fn new(shared: Rc<RefCell<SharedState>>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(model: Entity<DeskbarModel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
-        let shared_loop = shared.clone();
+        let _sub = cx.observe(&model, |_, _, cx| cx.notify());
+        let model_loop = model.clone();
+
         // Adaptive event-driven sync task: ticks at 40ms while a popover or
         // hover timer is active (instant outside-click & roll-out dismissal),
         // and sleeps 250ms when idle with zero idle redraws and zero OS thread churn.
@@ -871,152 +1149,7 @@ impl DeskbarView {
                     .timer(Duration::from_millis(sleep_ms))
                     .await;
                 let next_sleep = cx.update(|_window, cx| {
-                    let mut st = shared_loop.borrow_mut();
-                    let now = Instant::now();
-                    let dt = now.duration_since(st.last_tick);
-                    st.last_tick = now;
-
-                    // 1. Drain Tracker drag-and-drop pinning paths
-                    st.handle_dropped_paths(cx);
-
-                    // 2. Drain BDeskbar IPC commands (SetLocation / Expand / AlwaysOnTop)
-                    while let Some(cmd) = bridge::poll_deskbar_ipc_command() {
-                        match cmd {
-                            DeskbarIpcCommand::SetLocation { position, expanded } => {
-                                st.set_position(position, expanded, cx);
-                            }
-                            DeskbarIpcCommand::Expand(exp) => {
-                                let pos = st.settings.position;
-                                st.set_position(pos, exp, cx);
-                            }
-                            DeskbarIpcCommand::AlwaysOnTop(on_top) => {
-                                st.set_always_on_top(on_top, cx);
-                            }
-                            DeskbarIpcCommand::AutoRaise(v) => {
-                                st.settings.auto_raise = v;
-                                st.save_settings();
-                            }
-                            DeskbarIpcCommand::AutoHide(v) => {
-                                st.settings.auto_hide = v;
-                                st.save_settings();
-                            }
-                        }
-                    }
-
-                    // 3. Global pointer evaluation (ONLY while popover open or hover pending):
-                    //    - Dismisses Menu / ContextMenu / WindowPreview on outside desktop click
-                    //    - Dismisses WindowPreview reliably as soon as pointer rolls off icon/popover
-                    let pointer_active = st.is_popover_open() || st.hover_ctrl.is_busy();
-                    if pointer_active {
-                        if let Some((mx, my, buttons)) =
-                            st.platform.query_mouse_screen(st.bar_handle)
-                        {
-                            let prev_buttons = st.last_mouse_buttons;
-                            st.last_mouse_buttons = buttons;
-                            let preview_anchor = if st.manual_preview_lock {
-                                None
-                            } else {
-                                st.active_preview_anchor_screen()
-                            };
-                            let action = evaluate_global_pointer(
-                                mx,
-                                my,
-                                buttons,
-                                prev_buttons,
-                                st.bar_rect,
-                                st.popover_rect,
-                                preview_anchor,
-                                st.settings.position,
-                            );
-                            match action {
-                                PointerPopoverAction::DismissNow => {
-                                    let _ = st.hover_ctrl.dismiss();
-                                    st.hide_popover(cx);
-                                }
-                                PointerPopoverAction::StartCloseGrace => {
-                                    st.hover_ctrl.on_icon_leave();
-                                    st.hover_ctrl.on_popover_hover(false);
-                                }
-                                PointerPopoverAction::KeepOpen => {
-                                    let in_pop = st
-                                        .popover_rect
-                                        .is_some_and(|p| rect_contains(p, mx, my));
-                                    if in_pop {
-                                        st.hover_ctrl.on_popover_hover(true);
-                                    } else {
-                                        st.hover_ctrl.on_popover_hover(false);
-                                        st.hover_ctrl.on_icon_hover_alive();
-                                    }
-                                }
-                                PointerPopoverAction::None => {}
-                            }
-                        }
-                    } else {
-                        st.last_mouse_buttons = 0;
-                    }
-
-                    // 4. Advance Concept C roll-over preview debounce / close grace
-                    match st.hover_ctrl.tick(dt) {
-                        HoverTransition::Open(anchor) => {
-                            if st.settings.show_window_previews
-                                && !matches!(
-                                    st.popover,
-                                    PopoverMode::RenkuMenu { .. } | PopoverMode::AppContext(_)
-                                )
-                            {
-                                st.open_preview_popover(anchor, cx);
-                            }
-                        }
-                        HoverTransition::Close => {
-                            if matches!(st.popover, PopoverMode::WindowPreview(_)) {
-                                st.hide_popover(cx);
-                            }
-                        }
-                        HoverTransition::NoChange => {}
-                    }
-
-                    // 5. Event-driven OS watcher updates + screen changes + native replicants + zero-IPC clock
-                    bridge::check_slide_hide_watchdog();
-                    let ev = bridge::take_watcher_events();
-                    let mut bar_dirty = false;
-                    if (ev & bridge::EV_TRAY_CLICK) != 0
-                        && (st.is_popover_open() || st.hover_ctrl.is_busy())
-                    {
-                        let _ = st.hover_ctrl.dismiss();
-                        st.hide_popover(cx);
-                    }
-                    if (ev & bridge::EV_SCREEN_CHANGED) != 0 && st.refresh_screen_if_changed(cx) {
-                        bar_dirty = true;
-                    }
-                    if (ev & bridge::EV_REPLICANTS) != 0 && st.refresh_replicants() {
-                        bar_dirty = true;
-                    }
-                    if (ev & bridge::EV_APPS) != 0
-                        || now.duration_since(st.last_apps_refresh) >= Duration::from_secs(2)
-                    {
-                        st.last_apps_refresh = now;
-                        if st.refresh_teams() {
-                            bar_dirty = true;
-                        }
-                    }
-                    if now.duration_since(st.last_clock_refresh) >= Duration::from_secs(1) {
-                        st.last_clock_refresh = now;
-                        if st.refresh_screen_if_changed(cx) {
-                            bar_dirty = true;
-                        }
-                        if st.refresh_clock_only() {
-                            bar_dirty = true;
-                        }
-                    }
-                    if bar_dirty {
-                        st.notify_bar(cx);
-                    }
-
-                    if st.is_popover_open() || st.hover_ctrl.is_busy() {
-                        40u64
-                    } else {
-                        250u64
-                    }
+                    model_loop.update(cx, |m, cx| m.tick(cx))
                 });
                 match next_sleep {
                     Ok(ms) => sleep_ms = ms,
@@ -1027,57 +1160,85 @@ impl DeskbarView {
         .detach();
 
         Self {
-            shared,
+            model,
             focus_handle,
+            _sub,
         }
     }
 
     fn render_horizontal(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut st = self.shared.borrow_mut();
-        let p = st.palette();
-        let pos = st.settings.position;
-        let menu_open = matches!(st.popover, PopoverMode::RenkuMenu { .. });
-        let tray = st.tray;
-        let bar_w = st.bar_rect.w;
-        let bar_h = st.bar_rect.h;
-        let replicant_metrics = st.replicants;
-        let show_date = st.settings.show_date;
-        let show_seconds = st.settings.show_seconds;
-        let date_text = st
-            .catalog
-            .format_short_date(tray.weekday_sun0, tray.day, tray.month);
-        let time_text = if show_seconds {
-            format!("{:02}:{:02}:{:02}", tray.hour, tray.minute, tray.second)
-        } else {
-            format!("{:02}:{:02}", tray.hour, tray.minute)
-        };
-
-        // Pre-resolve cached HVIF icons so we release mutable borrow before closures
-        let pinned_items: Vec<(usize, PinnedSlot, Option<Arc<RenderImage>>)> = st
-            .pinned_slots
-            .clone()
-            .into_iter()
-            .enumerate()
-            .map(|(i, slot)| {
-                let ic = st.icon_for(&slot.app.path, &slot.app.signature);
-                (i, slot, ic)
-            })
-            .collect();
-        let running_items: Vec<(usize, RunningAppEntry, Option<Arc<RenderImage>>)> = st
-            .running_apps
-            .clone()
-            .into_iter()
-            .enumerate()
-            .map(|(i, app)| {
-                let ic = st.icon_for(&app.path, &app.signature);
-                (i, app, ic)
-            })
-            .collect();
-        let drag_state = st.pin_drag.clone();
+        let (
+            p,
+            pos,
+            menu_open,
+            bar_w,
+            bar_h,
+            replicant_metrics,
+            show_date,
+            show_seconds,
+            date_text,
+            time_text,
+            pinned_items,
+            running_items,
+            drag_state,
+        ) = self.model.update(cx, |st, _| {
+            let p = st.palette();
+            let pos = st.settings.position;
+            let menu_open = matches!(st.popover, PopoverMode::RenkuMenu { .. });
+            let tray = st.tray;
+            let bar_w = st.bar_rect.w;
+            let bar_h = st.bar_rect.h;
+            let replicant_metrics = st.replicants;
+            let show_date = st.settings.show_date;
+            let show_seconds = st.settings.show_seconds;
+            let date_text = st
+                .catalog
+                .format_short_date(tray.weekday_sun0, tray.day, tray.month);
+            let time_text = if show_seconds {
+                format!("{:02}:{:02}:{:02}", tray.hour, tray.minute, tray.second)
+            } else {
+                format!("{:02}:{:02}", tray.hour, tray.minute)
+            };
+            let pinned_items: Vec<(usize, PinnedSlot, Option<Arc<RenderImage>>)> = st
+                .pinned_slots
+                .clone()
+                .into_iter()
+                .enumerate()
+                .map(|(i, slot)| {
+                    let ic = st.icon_for(&slot.app.path, &slot.app.signature);
+                    (i, slot, ic)
+                })
+                .collect();
+            let running_items: Vec<(usize, RunningAppEntry, Option<Arc<RenderImage>>)> = st
+                .running_apps
+                .clone()
+                .into_iter()
+                .enumerate()
+                .map(|(i, app)| {
+                    let ic = st.icon_for(&app.path, &app.signature);
+                    (i, app, ic)
+                })
+                .collect();
+            let drag_state = st.pin_drag.clone();
+            (
+                p,
+                pos,
+                menu_open,
+                bar_w,
+                bar_h,
+                replicant_metrics,
+                show_date,
+                show_seconds,
+                date_text,
+                time_text,
+                pinned_items,
+                running_items,
+                drag_state,
+            )
+        });
         let total_pins = pinned_items.len();
-        drop(st);
 
-        let shared_root = self.shared.clone();
+        let m_root = self.model.clone();
         let mut bar = div()
             .id("renku-deskbar-h")
             .track_focus(&self.focus_handle)
@@ -1096,57 +1257,67 @@ impl DeskbarView {
             .justify_between()
             .gap(px(6.0))
             .on_mouse_move({
-                let sh = shared_root.clone();
+                let m = m_root.clone();
                 move |ev: &MouseMoveEvent, _, cx| {
-                    let mut st = sh.borrow_mut();
-                    let Some(drag) = st.pin_drag.as_mut() else {
-                        return;
-                    };
-                    let mx: f32 = ev.position.x.into();
-                    let my: f32 = ev.position.y.into();
-                    if !drag.active
-                        && ((mx - drag.start_x).hypot(my - drag.start_y) >= DRAG_THRESHOLD_PX)
-                    {
-                        drag.active = true;
-                        st.notify_bar(cx);
-                    }
+                    m.update(cx, |st, cx| {
+                        let Some(drag) = st.pin_drag.as_mut() else {
+                            return;
+                        };
+                        let mx: f32 = ev.position.x.into();
+                        let my: f32 = ev.position.y.into();
+                        if !drag.active
+                            && ((mx - drag.start_x).hypot(my - drag.start_y) >= DRAG_THRESHOLD_PX)
+                        {
+                            drag.active = true;
+                            cx.notify();
+                        }
+                    });
                 }
             })
             .on_mouse_up(MouseButton::Left, {
-                let sh = shared_root.clone();
+                let m = m_root.clone();
                 move |_, _, cx| {
-                    let mut st = sh.borrow_mut();
-                    let Some(drag) = st.pin_drag.take() else {
-                        return;
-                    };
-                    if drag.active {
-                        if drag.from_idx != drag.over_idx
-                            && st.pinned_store.move_index(drag.from_idx, drag.over_idx)
-                        {
-                            st.save_pins();
-                            st.refresh_teams();
+                    m.update(cx, |st, cx| {
+                        let Some(drag) = st.pin_drag.take() else {
+                            return;
+                        };
+                        if drag.active {
+                            if let Some(current_from) =
+                                st.pinned_store.index_of(&drag.signature, &drag.path)
+                                && current_from != drag.over_idx
+                                && st.pinned_store.move_index(current_from, drag.over_idx)
+                            {
+                                st.commit_pin_mutation(false, cx);
+                            } else {
+                                cx.notify();
+                            }
+                        } else {
+                            st.activate_or_launch_app(
+                                &drag.path,
+                                &drag.signature,
+                                &drag.team_ids,
+                                cx,
+                            );
                         }
-                        st.notify_bar(cx);
-                    } else {
-                        st.activate_or_launch_app(&drag.path, &drag.signature, &drag.team_ids, cx);
-                    }
+                    });
                 }
             })
             .on_mouse_down(MouseButton::Left, {
-                let sh = shared_root.clone();
+                let m = m_root.clone();
                 move |_, _, cx| {
-                    let mut st = sh.borrow_mut();
-                    if st.is_popover_open() {
-                        let _ = st.hover_ctrl.dismiss();
-                        st.hide_popover(cx);
-                    }
+                    m.update(cx, |st, cx| {
+                        if st.is_popover_open() {
+                            let _ = st.hover_ctrl.dismiss();
+                            st.hide_popover(cx);
+                        }
+                    });
                 }
             })
             .on_hover({
-                let sh = shared_root.clone();
-                move |hovering: &bool, _, _| {
+                let m = m_root.clone();
+                move |hovering: &bool, _, cx| {
                     if !*hovering {
-                        sh.borrow_mut().hover_ctrl.on_icon_leave();
+                        m.update(cx, |st, _| st.hover_ctrl.on_icon_leave());
                     }
                 }
             });
@@ -1177,11 +1348,12 @@ impl DeskbarView {
                     .items_center()
                     .gap(px(7.0))
                     .on_mouse_down(MouseButton::Left, {
-                        let sh = self.shared.clone();
+                        let m = self.model.clone();
                         move |_, _, cx| {
                             cx.stop_propagation();
-                            sh.borrow_mut()
-                                .toggle_renku_menu(ScreenRect::new(8.0, 4.0, 108.0, 36.0), cx);
+                            m.update(cx, |st, cx| {
+                                st.toggle_renku_menu(ScreenRect::new(8.0, 4.0, 108.0, 36.0), cx);
+                            });
                         }
                     })
                     .child(
@@ -1209,11 +1381,12 @@ impl DeskbarView {
                     .items_center()
                     .justify_center()
                     .on_mouse_down(MouseButton::Left, {
-                        let sh = self.shared.clone();
+                        let m = self.model.clone();
                         move |_, _, cx| {
                             cx.stop_propagation();
-                            sh.borrow_mut()
-                                .launch_shell_overlay(ShellApp::Spotlight, cx);
+                            m.update(cx, |st, cx| {
+                                st.launch_shell_overlay(ShellApp::Spotlight, cx);
+                            });
                         }
                     })
                     .child(
@@ -1234,11 +1407,12 @@ impl DeskbarView {
                     .items_center()
                     .justify_center()
                     .on_mouse_down(MouseButton::Left, {
-                        let sh = self.shared.clone();
+                        let m = self.model.clone();
                         move |_, _, cx| {
                             cx.stop_propagation();
-                            sh.borrow_mut()
-                                .launch_shell_overlay(ShellApp::MissionControl, cx);
+                            m.update(cx, |st, cx| {
+                                st.launch_shell_overlay(ShellApp::MissionControl, cx);
+                            });
                         }
                     })
                     .child(
@@ -1259,8 +1433,6 @@ impl DeskbarView {
             .gap(px(4.0))
             .overflow_hidden();
 
-        // Exact anchor x for horizontal pinned icons:
-        // 8 (bar pad) + 104 (RenkuOS) + 4 + 30 (Spot) + 4 + 30 (MC) + 4 + 9 (divider) + 6 (gap) = 199px
         let pin_base_x = 199.0f32;
         for (idx, slot, icon_opt) in pinned_items {
             let icon_x = pin_base_x + (idx as f32) * 42.0;
@@ -1293,116 +1465,106 @@ impl DeskbarView {
                 .items_center()
                 .justify_center()
                 .on_hover({
-                    let sh = self.shared.clone();
+                    let m = self.model.clone();
                     move |hovering: &bool, window, cx| {
-                        let mut st = sh.borrow_mut();
-                        if let Some(drag) = st.pin_drag.as_mut()
-                            && drag.active
-                            && *hovering
-                        {
-                            drag.over_idx = idx;
-                            st.notify_bar(cx);
-                            return;
-                        }
-                        if *hovering {
-                            if slot_for_hover.running && st.settings.show_window_previews {
-                                let mp = window.mouse_position();
-                                let resolved_anchor = reconcile_anchor_with_pointer(
-                                    anchor_rect,
-                                    f32::from(mp.x),
-                                    f32::from(mp.y),
-                                );
-                                let anchor = PreviewAnchor {
-                                    signature: slot_for_hover.app.signature.clone(),
-                                    path: slot_for_hover.app.path.clone(),
-                                    app_name: slot_for_hover.app.display_name.clone(),
-                                    is_pinned: true,
-                                    team_ids: slot_for_hover.team_ids.clone(),
-                                    anchor_local: resolved_anchor,
-                                };
-                                st.manual_preview_lock = false;
-                                if let HoverTransition::Open(a) = st.hover_ctrl.on_icon_enter(anchor)
-                                {
-                                    st.open_preview_popover(a, cx);
+                        let mp = window.mouse_position();
+                        m.update(cx, |st, cx| {
+                            if let Some(drag) = st.pin_drag.as_mut()
+                                && drag.active
+                                && *hovering
+                            {
+                                drag.over_idx = idx;
+                                cx.notify();
+                                return;
+                            }
+                            if *hovering {
+                                if slot_for_hover.running && st.settings.show_window_previews {
+                                    let resolved_anchor = reconcile_anchor_with_pointer(
+                                        anchor_rect,
+                                        f32::from(mp.x),
+                                        f32::from(mp.y),
+                                    );
+                                    let anchor = PreviewAnchor {
+                                        signature: slot_for_hover.app.signature.clone(),
+                                        path: slot_for_hover.app.path.clone(),
+                                        app_name: slot_for_hover.app.display_name.clone(),
+                                        is_pinned: true,
+                                        team_ids: slot_for_hover.team_ids.clone(),
+                                        anchor_local: resolved_anchor,
+                                    };
+                                    st.manual_preview_lock = false;
+                                    if let HoverTransition::Open(a) =
+                                        st.hover_ctrl.on_icon_enter(anchor)
+                                    {
+                                        st.open_preview_popover(a, cx);
+                                    }
+                                } else {
+                                    st.hover_ctrl.on_icon_leave();
                                 }
                             } else {
-                                st.hover_ctrl.on_icon_leave();
+                                st.hover_ctrl.on_icon_leave_for(
+                                    &slot_for_hover.app.signature,
+                                    &slot_for_hover.app.path,
+                                );
                             }
-                        } else {
-                            st.hover_ctrl.on_icon_leave_for(
-                                &slot_for_hover.app.signature,
-                                &slot_for_hover.app.path,
-                            );
-                        }
+                        });
                     }
                 })
                 .on_mouse_down(MouseButton::Left, {
-                    let sh = self.shared.clone();
+                    let m = self.model.clone();
                     move |ev: &MouseDownEvent, _, cx| {
                         cx.stop_propagation();
                         let sx: f32 = ev.position.x.into();
                         let sy: f32 = ev.position.y.into();
-                        let mut st = sh.borrow_mut();
-                        if st.is_popover_open() {
-                            let _ = st.hover_ctrl.dismiss();
-                            st.hide_popover(cx);
-                        }
-                        st.pin_drag = Some(PinDragState {
-                            from_idx: idx,
-                            start_x: sx,
-                            start_y: sy,
-                            active: false,
-                            over_idx: idx,
-                            path: slot_for_click.app.path.clone(),
-                            signature: slot_for_click.app.signature.clone(),
-                            team_ids: slot_for_click.team_ids.clone(),
+                        m.update(cx, |st, cx| {
+                            if st.is_popover_open() {
+                                let _ = st.hover_ctrl.dismiss();
+                                st.hide_popover(cx);
+                            }
+                            st.pin_drag = Some(PinDragState {
+                                start_x: sx,
+                                start_y: sy,
+                                active: false,
+                                over_idx: idx,
+                                path: slot_for_click.app.path.clone(),
+                                signature: slot_for_click.app.signature.clone(),
+                                team_ids: slot_for_click.team_ids.clone(),
+                            });
                         });
                     }
                 })
                 .on_mouse_down(MouseButton::Right, {
-                    let sh = self.shared.clone();
-                    move |_, _, cx| {
+                    let m = self.model.clone();
+                    move |ev: &MouseDownEvent, _, cx| {
                         cx.stop_propagation();
-                        sh.borrow_mut().open_context_menu(
-                            ContextMenuTarget {
-                                signature: slot_for_rclick.app.signature.clone(),
-                                path: slot_for_rclick.app.path.clone(),
-                                name: slot_for_rclick.app.display_name.clone(),
-                                is_pinned: true,
-                                pinned_index: Some(idx),
-                                pinned_total: total_pins,
-                                running: slot_for_rclick.running,
-                                team_ids: slot_for_rclick.team_ids.clone(),
-                                anchor_local: anchor_rect,
-                            },
-                            cx,
+                        let resolved = reconcile_anchor_with_pointer(
+                            anchor_rect,
+                            f32::from(ev.position.x),
+                            f32::from(ev.position.y),
                         );
+                        m.update(cx, |st, cx| {
+                            st.open_context_menu(
+                                ContextMenuTarget {
+                                    signature: slot_for_rclick.app.signature.clone(),
+                                    path: slot_for_rclick.app.path.clone(),
+                                    name: slot_for_rclick.app.display_name.clone(),
+                                    is_pinned: true,
+                                    pinned_index: Some(idx),
+                                    pinned_total: total_pins,
+                                    running: slot_for_rclick.running,
+                                    team_ids: slot_for_rclick.team_ids.clone(),
+                                    anchor_local: resolved,
+                                },
+                                cx,
+                            );
+                        });
                     }
                 });
 
             if let Some(ic) = icon_opt {
                 tile = tile.child(img(ImageSource::Render(ic)).w(px(26.0)).h(px(26.0)));
             } else {
-                let ch = slot
-                    .app
-                    .display_name
-                    .chars()
-                    .next()
-                    .unwrap_or('A')
-                    .to_ascii_uppercase();
-                tile = tile.child(
-                    div()
-                        .w(px(26.0))
-                        .h(px(26.0))
-                        .rounded(px(5.0))
-                        .bg(rgb(RENKU_BLUE_HEX))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(12.5))
-                        .text_color(rgb(0xFFFFFF))
-                        .child(SharedString::from(ch.to_string())),
-                );
+                tile = tile.child(render_app_fallback_badge(&slot.app.display_name, 26.0));
             }
 
             if slot.running {
@@ -1460,67 +1622,78 @@ impl DeskbarView {
                     .items_center()
                     .gap(px(6.0))
                     .on_hover({
-                        let sh = self.shared.clone();
+                        let m = self.model.clone();
                         move |hovering: &bool, window, cx| {
-                            let mut st = sh.borrow_mut();
-                            if *hovering && st.settings.show_window_previews {
-                                let mp = window.mouse_position();
-                                let resolved_anchor = reconcile_anchor_with_pointer(
-                                    anchor_rect,
-                                    f32::from(mp.x),
-                                    f32::from(mp.y),
-                                );
-                                let anchor = PreviewAnchor {
-                                    signature: app_hover.signature.clone(),
-                                    path: app_hover.path.clone(),
-                                    app_name: app_hover.name.clone(),
-                                    is_pinned: false,
-                                    team_ids: app_hover.team_ids.clone(),
-                                    anchor_local: resolved_anchor,
-                                };
-                                st.manual_preview_lock = false;
-                                if let HoverTransition::Open(a) = st.hover_ctrl.on_icon_enter(anchor)
-                                {
-                                    st.open_preview_popover(a, cx);
+                            let mp = window.mouse_position();
+                            m.update(cx, |st, cx| {
+                                if *hovering && st.settings.show_window_previews {
+                                    let resolved_anchor = reconcile_anchor_with_pointer(
+                                        anchor_rect,
+                                        f32::from(mp.x),
+                                        f32::from(mp.y),
+                                    );
+                                    let anchor = PreviewAnchor {
+                                        signature: app_hover.signature.clone(),
+                                        path: app_hover.path.clone(),
+                                        app_name: app_hover.name.clone(),
+                                        is_pinned: false,
+                                        team_ids: app_hover.team_ids.clone(),
+                                        anchor_local: resolved_anchor,
+                                    };
+                                    st.manual_preview_lock = false;
+                                    if let HoverTransition::Open(a) =
+                                        st.hover_ctrl.on_icon_enter(anchor)
+                                    {
+                                        st.open_preview_popover(a, cx);
+                                    }
+                                } else {
+                                    st.hover_ctrl.on_icon_leave_for(
+                                        &app_hover.signature,
+                                        &app_hover.path,
+                                    );
                                 }
-                            } else {
-                                st.hover_ctrl.on_icon_leave_for(
-                                    &app_hover.signature,
-                                    &app_hover.path,
-                                );
-                            }
+                            });
                         }
                     })
                     .on_mouse_down(MouseButton::Left, {
-                        let sh = self.shared.clone();
+                        let m = self.model.clone();
                         move |_, _, cx| {
                             cx.stop_propagation();
-                            sh.borrow_mut().activate_or_launch_app(
-                                &app_click.path,
-                                &app_click.signature,
-                                &app_click.team_ids,
-                                cx,
-                            );
+                            m.update(cx, |st, cx| {
+                                st.activate_or_launch_app(
+                                    &app_click.path,
+                                    &app_click.signature,
+                                    &app_click.team_ids,
+                                    cx,
+                                );
+                            });
                         }
                     })
                     .on_mouse_down(MouseButton::Right, {
-                        let sh = self.shared.clone();
-                        move |_, _, cx| {
+                        let m = self.model.clone();
+                        move |ev: &MouseDownEvent, _, cx| {
                             cx.stop_propagation();
-                            sh.borrow_mut().open_context_menu(
-                                ContextMenuTarget {
-                                    signature: app_rclick.signature.clone(),
-                                    path: app_rclick.path.clone(),
-                                    name: app_rclick.name.clone(),
-                                    is_pinned: false,
-                                    pinned_index: None,
-                                    pinned_total: total_pins,
-                                    running: true,
-                                    team_ids: app_rclick.team_ids.clone(),
-                                    anchor_local: anchor_rect,
-                                },
-                                cx,
+                            let resolved = reconcile_anchor_with_pointer(
+                                anchor_rect,
+                                f32::from(ev.position.x),
+                                f32::from(ev.position.y),
                             );
+                            m.update(cx, |st, cx| {
+                                st.open_context_menu(
+                                    ContextMenuTarget {
+                                        signature: app_rclick.signature.clone(),
+                                        path: app_rclick.path.clone(),
+                                        name: app_rclick.name.clone(),
+                                        is_pinned: false,
+                                        pinned_index: None,
+                                        pinned_total: total_pins,
+                                        running: true,
+                                        team_ids: app_rclick.team_ids.clone(),
+                                        anchor_local: resolved,
+                                    },
+                                    cx,
+                                );
+                            });
                         }
                     });
 
@@ -1572,7 +1745,6 @@ impl DeskbarView {
                 .child(div().w(px(1.0)).h(px(22.0)).bg(rgb(p.divider)));
         }
 
-        // Clock & Date (explicit fixed width so native "Status" aligns flush to the divider)
         let mut clock_box = div()
             .id("db-clock-btn")
             .cursor_pointer()
@@ -1587,11 +1759,12 @@ impl DeskbarView {
             .justify_center()
             .gap(px(1.0))
             .on_mouse_down(MouseButton::Left, {
-                let sh = self.shared.clone();
+                let m = self.model.clone();
                 move |_, _, cx| {
                     cx.stop_propagation();
-                    sh.borrow_mut()
-                        .launch_shell_overlay(ShellApp::NotificationCenter, cx);
+                    m.update(cx, |st, cx| {
+                        st.launch_shell_overlay(ShellApp::NotificationCenter, cx);
+                    });
                 }
             })
             .child(
@@ -1614,55 +1787,82 @@ impl DeskbarView {
         }
         right_tray = right_tray.child(clock_box);
 
-        let _ = cx;
         bar = bar.child(left_cluster).child(center).child(right_tray);
         bar
     }
 
     fn render_vertical(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut st = self.shared.borrow_mut();
-        let p = st.palette();
-        let pos = st.settings.position;
-        let is_top_anchor = pos.is_top();
-        let menu_open = matches!(st.popover, PopoverMode::RenkuMenu { .. });
-        let tray = st.tray;
-        let bar_w = st.bar_rect.w;
-        let bar_h = st.bar_rect.h;
-        let replicant_metrics = st.replicants;
-        let show_seconds = st.settings.show_seconds;
-        let date_text = st
-            .catalog
-            .format_short_date(tray.weekday_sun0, tray.day, tray.month);
-        let time_text = if show_seconds {
-            format!("{:02}:{:02}:{:02}", tray.hour, tray.minute, tray.second)
-        } else {
-            format!("{:02}:{:02}", tray.hour, tray.minute)
-        };
-
-        let pinned_items: Vec<(usize, PinnedSlot, Option<Arc<RenderImage>>)> = st
-            .pinned_slots
-            .clone()
-            .into_iter()
-            .enumerate()
-            .map(|(i, slot)| {
-                let ic = st.icon_for(&slot.app.path, &slot.app.signature);
-                (i, slot, ic)
-            })
-            .collect();
-        let running_items: Vec<(usize, RunningAppEntry, Option<Arc<RenderImage>>)> = st
-            .running_apps
-            .clone()
-            .into_iter()
-            .enumerate()
-            .map(|(i, app)| {
-                let ic = st.icon_for(&app.path, &app.signature);
-                (i, app, ic)
-            })
-            .collect();
+        let (
+            p,
+            pos,
+            is_top_anchor,
+            menu_open,
+            bar_w,
+            bar_h,
+            replicant_metrics,
+            date_text,
+            time_text,
+            pinned_items,
+            running_items,
+        ) = self.model.update(cx, |st, _| {
+            let p = st.palette();
+            let pos = st.settings.position;
+            let is_top_anchor = pos.is_top();
+            let menu_open = matches!(st.popover, PopoverMode::RenkuMenu { .. });
+            let tray = st.tray;
+            let bar_w = st.bar_rect.w;
+            let bar_h = st.bar_rect.h;
+            let replicant_metrics = st.replicants;
+            let show_seconds = st.settings.show_seconds;
+            let date_text = st
+                .catalog
+                .format_short_date(tray.weekday_sun0, tray.day, tray.month);
+            let time_text = if show_seconds {
+                format!("{:02}:{:02}:{:02}", tray.hour, tray.minute, tray.second)
+            } else {
+                format!("{:02}:{:02}", tray.hour, tray.minute)
+            };
+            let pinned_items: Vec<(usize, PinnedSlot, Option<Arc<RenderImage>>)> = st
+                .pinned_slots
+                .clone()
+                .into_iter()
+                .enumerate()
+                .map(|(i, slot)| {
+                    let ic = st.icon_for(&slot.app.path, &slot.app.signature);
+                    (i, slot, ic)
+                })
+                .collect();
+            let running_items: Vec<(usize, RunningAppEntry, Option<Arc<RenderImage>>)> = st
+                .running_apps
+                .clone()
+                .into_iter()
+                .enumerate()
+                .map(|(i, app)| {
+                    let ic = st.icon_for(&app.path, &app.signature);
+                    (i, app, ic)
+                })
+                .collect();
+            (
+                p,
+                pos,
+                is_top_anchor,
+                menu_open,
+                bar_w,
+                bar_h,
+                replicant_metrics,
+                date_text,
+                time_text,
+                pinned_items,
+                running_items,
+            )
+        });
         let total_pins = pinned_items.len();
-        drop(st);
 
-        let menu_anchor_y = if is_top_anchor { 8.0 } else { (bar_h - 44.0).max(8.0) };
+        let menu_anchor_y = if is_top_anchor {
+            8.0
+        } else {
+            (bar_h - 44.0).max(8.0)
+        };
         let header = div()
             .w_full()
             .h(px(40.0))
@@ -1689,13 +1889,15 @@ impl DeskbarView {
                     .items_center()
                     .gap(px(6.0))
                     .on_mouse_down(MouseButton::Left, {
-                        let sh = self.shared.clone();
+                        let m = self.model.clone();
                         move |_, _, cx| {
                             cx.stop_propagation();
-                            sh.borrow_mut().toggle_renku_menu(
-                                ScreenRect::new(8.0, menu_anchor_y, 170.0, 32.0),
-                                cx,
-                            );
+                            m.update(cx, |st, cx| {
+                                st.toggle_renku_menu(
+                                    ScreenRect::new(8.0, menu_anchor_y, 170.0, 32.0),
+                                    cx,
+                                );
+                            });
                         }
                     })
                     .child(
@@ -1729,11 +1931,12 @@ impl DeskbarView {
                             .items_center()
                             .justify_center()
                             .on_mouse_down(MouseButton::Left, {
-                                let sh = self.shared.clone();
+                                let m = self.model.clone();
                                 move |_, _, cx| {
                                     cx.stop_propagation();
-                                    sh.borrow_mut()
-                                        .launch_shell_overlay(ShellApp::Spotlight, cx);
+                                    m.update(cx, |st, cx| {
+                                        st.launch_shell_overlay(ShellApp::Spotlight, cx);
+                                    });
                                 }
                             })
                             .child(
@@ -1754,11 +1957,12 @@ impl DeskbarView {
                             .items_center()
                             .justify_center()
                             .on_mouse_down(MouseButton::Left, {
-                                let sh = self.shared.clone();
+                                let m = self.model.clone();
                                 move |_, _, cx| {
                                     cx.stop_propagation();
-                                    sh.borrow_mut()
-                                        .launch_shell_overlay(ShellApp::MissionControl, cx);
+                                    m.update(cx, |st, cx| {
+                                        st.launch_shell_overlay(ShellApp::MissionControl, cx);
+                                    });
                                 }
                             })
                             .child(
@@ -1772,9 +1976,8 @@ impl DeskbarView {
         // Native Haiku BShelf Replicant Tray ("Status") slot + Clock/Date strip
         let tray_frame_v =
             compute_tray_frame_vertical(bar_w, bar_h, pos, replicant_metrics.content_h);
-        let status_tray_h = vertical_status_tray_height(
-            tray_frame_v.map_or(0.0, |tf| tf.h),
-        );
+        let status_tray_h =
+            vertical_status_tray_height(tray_frame_v.map_or(0.0, |tf| tf.h));
         let mut status_tray = div()
             .w_full()
             .px(px(10.0))
@@ -1809,11 +2012,12 @@ impl DeskbarView {
                 .items_center()
                 .justify_between()
                 .on_mouse_down(MouseButton::Left, {
-                    let sh = self.shared.clone();
+                    let m = self.model.clone();
                     move |_, _, cx| {
                         cx.stop_propagation();
-                        sh.borrow_mut()
-                            .launch_shell_overlay(ShellApp::NotificationCenter, cx);
+                        m.update(cx, |st, cx| {
+                            st.launch_shell_overlay(ShellApp::NotificationCenter, cx);
+                        });
                     }
                 })
                 .child(
@@ -1873,73 +2077,90 @@ impl DeskbarView {
                 .items_center()
                 .justify_center()
                 .on_hover({
-                    let sh = self.shared.clone();
+                    let m = self.model.clone();
                     move |hovering: &bool, window, cx| {
-                        let mut st = sh.borrow_mut();
-                        if *hovering && slot_hover.running && st.settings.show_window_previews {
-                            let mp = window.mouse_position();
-                            let resolved_anchor = reconcile_anchor_with_pointer(
-                                anchor_rect,
-                                f32::from(mp.x),
-                                f32::from(mp.y),
-                            );
-                            let anchor = PreviewAnchor {
-                                signature: slot_hover.app.signature.clone(),
-                                path: slot_hover.app.path.clone(),
-                                app_name: slot_hover.app.display_name.clone(),
-                                is_pinned: true,
-                                team_ids: slot_hover.team_ids.clone(),
-                                anchor_local: resolved_anchor,
-                            };
-                            st.manual_preview_lock = false;
-                            if let HoverTransition::Open(a) = st.hover_ctrl.on_icon_enter(anchor) {
-                                st.open_preview_popover(a, cx);
+                        let mp = window.mouse_position();
+                        m.update(cx, |st, cx| {
+                            if *hovering
+                                && slot_hover.running
+                                && st.settings.show_window_previews
+                            {
+                                let resolved_anchor = reconcile_anchor_with_pointer(
+                                    anchor_rect,
+                                    f32::from(mp.x),
+                                    f32::from(mp.y),
+                                );
+                                let anchor = PreviewAnchor {
+                                    signature: slot_hover.app.signature.clone(),
+                                    path: slot_hover.app.path.clone(),
+                                    app_name: slot_hover.app.display_name.clone(),
+                                    is_pinned: true,
+                                    team_ids: slot_hover.team_ids.clone(),
+                                    anchor_local: resolved_anchor,
+                                };
+                                st.manual_preview_lock = false;
+                                if let HoverTransition::Open(a) =
+                                    st.hover_ctrl.on_icon_enter(anchor)
+                                {
+                                    st.open_preview_popover(a, cx);
+                                }
+                            } else if *hovering {
+                                st.hover_ctrl.on_icon_leave();
+                            } else {
+                                st.hover_ctrl.on_icon_leave_for(
+                                    &slot_hover.app.signature,
+                                    &slot_hover.app.path,
+                                );
                             }
-                        } else if *hovering {
-                            st.hover_ctrl.on_icon_leave();
-                        } else {
-                            st.hover_ctrl.on_icon_leave_for(
-                                &slot_hover.app.signature,
-                                &slot_hover.app.path,
-                            );
-                        }
+                        });
                     }
                 })
                 .on_mouse_down(MouseButton::Left, {
-                    let sh = self.shared.clone();
+                    let m = self.model.clone();
                     move |_, _, cx| {
                         cx.stop_propagation();
-                        sh.borrow_mut().activate_or_launch_app(
-                            &slot_click.app.path,
-                            &slot_click.app.signature,
-                            &slot_click.team_ids,
-                            cx,
-                        );
+                        m.update(cx, |st, cx| {
+                            st.activate_or_launch_app(
+                                &slot_click.app.path,
+                                &slot_click.app.signature,
+                                &slot_click.team_ids,
+                                cx,
+                            );
+                        });
                     }
                 })
                 .on_mouse_down(MouseButton::Right, {
-                    let sh = self.shared.clone();
-                    move |_, _, cx| {
+                    let m = self.model.clone();
+                    move |ev: &MouseDownEvent, _, cx| {
                         cx.stop_propagation();
-                        sh.borrow_mut().open_context_menu(
-                            ContextMenuTarget {
-                                signature: slot_rclick.app.signature.clone(),
-                                path: slot_rclick.app.path.clone(),
-                                name: slot_rclick.app.display_name.clone(),
-                                is_pinned: true,
-                                pinned_index: Some(idx),
-                                pinned_total: total_pins,
-                                running: slot_rclick.running,
-                                team_ids: slot_rclick.team_ids.clone(),
-                                anchor_local: anchor_rect,
-                            },
-                            cx,
+                        let resolved = reconcile_anchor_with_pointer(
+                            anchor_rect,
+                            f32::from(ev.position.x),
+                            f32::from(ev.position.y),
                         );
+                        m.update(cx, |st, cx| {
+                            st.open_context_menu(
+                                ContextMenuTarget {
+                                    signature: slot_rclick.app.signature.clone(),
+                                    path: slot_rclick.app.path.clone(),
+                                    name: slot_rclick.app.display_name.clone(),
+                                    is_pinned: true,
+                                    pinned_index: Some(idx),
+                                    pinned_total: total_pins,
+                                    running: slot_rclick.running,
+                                    team_ids: slot_rclick.team_ids.clone(),
+                                    anchor_local: resolved,
+                                },
+                                cx,
+                            );
+                        });
                     }
                 });
 
             if let Some(ic) = icon_opt {
                 tile = tile.child(img(ImageSource::Render(ic)).w(px(24.0)).h(px(24.0)));
+            } else {
+                tile = tile.child(render_app_fallback_badge(&slot.app.display_name, 24.0));
             }
             if slot.running {
                 let col = if slot.active {
@@ -2006,66 +2227,76 @@ impl DeskbarView {
                 .items_center()
                 .gap(px(7.0))
                 .on_hover({
-                    let sh = self.shared.clone();
+                    let m = self.model.clone();
                     move |hovering: &bool, window, cx| {
-                        let mut st = sh.borrow_mut();
-                        if *hovering && st.settings.show_window_previews {
-                            let mp = window.mouse_position();
-                            let resolved_anchor = reconcile_anchor_with_pointer(
-                                anchor_rect,
-                                f32::from(mp.x),
-                                f32::from(mp.y),
-                            );
-                            let anchor = PreviewAnchor {
-                                signature: app_hover.signature.clone(),
-                                path: app_hover.path.clone(),
-                                app_name: app_hover.name.clone(),
-                                is_pinned: false,
-                                team_ids: app_hover.team_ids.clone(),
-                                anchor_local: resolved_anchor,
-                            };
-                            st.manual_preview_lock = false;
-                            if let HoverTransition::Open(a) = st.hover_ctrl.on_icon_enter(anchor) {
-                                st.open_preview_popover(a, cx);
+                        let mp = window.mouse_position();
+                        m.update(cx, |st, cx| {
+                            if *hovering && st.settings.show_window_previews {
+                                let resolved_anchor = reconcile_anchor_with_pointer(
+                                    anchor_rect,
+                                    f32::from(mp.x),
+                                    f32::from(mp.y),
+                                );
+                                let anchor = PreviewAnchor {
+                                    signature: app_hover.signature.clone(),
+                                    path: app_hover.path.clone(),
+                                    app_name: app_hover.name.clone(),
+                                    is_pinned: false,
+                                    team_ids: app_hover.team_ids.clone(),
+                                    anchor_local: resolved_anchor,
+                                };
+                                st.manual_preview_lock = false;
+                                if let HoverTransition::Open(a) =
+                                    st.hover_ctrl.on_icon_enter(anchor)
+                                {
+                                    st.open_preview_popover(a, cx);
+                                }
+                            } else {
+                                st.hover_ctrl
+                                    .on_icon_leave_for(&app_hover.signature, &app_hover.path);
                             }
-                        } else {
-                            st.hover_ctrl.on_icon_leave_for(
-                                &app_hover.signature,
-                                &app_hover.path,
-                            );
-                        }
+                        });
                     }
                 })
                 .on_mouse_down(MouseButton::Left, {
-                    let sh = self.shared.clone();
+                    let m = self.model.clone();
                     move |_, _, cx| {
                         cx.stop_propagation();
-                        sh.borrow_mut().activate_or_launch_app(
-                            &app_click.path,
-                            &app_click.signature,
-                            &app_click.team_ids,
-                            cx,
-                        );
+                        m.update(cx, |st, cx| {
+                            st.activate_or_launch_app(
+                                &app_click.path,
+                                &app_click.signature,
+                                &app_click.team_ids,
+                                cx,
+                            );
+                        });
                     }
                 })
                 .on_mouse_down(MouseButton::Right, {
-                    let sh = self.shared.clone();
-                    move |_, _, cx| {
+                    let m = self.model.clone();
+                    move |ev: &MouseDownEvent, _, cx| {
                         cx.stop_propagation();
-                        sh.borrow_mut().open_context_menu(
-                            ContextMenuTarget {
-                                signature: app_rclick.signature.clone(),
-                                path: app_rclick.path.clone(),
-                                name: app_rclick.name.clone(),
-                                is_pinned: false,
-                                pinned_index: None,
-                                pinned_total: total_pins,
-                                running: true,
-                                team_ids: app_rclick.team_ids.clone(),
-                                anchor_local: anchor_rect,
-                            },
-                            cx,
+                        let resolved = reconcile_anchor_with_pointer(
+                            anchor_rect,
+                            f32::from(ev.position.x),
+                            f32::from(ev.position.y),
                         );
+                        m.update(cx, |st, cx| {
+                            st.open_context_menu(
+                                ContextMenuTarget {
+                                    signature: app_rclick.signature.clone(),
+                                    path: app_rclick.path.clone(),
+                                    name: app_rclick.name.clone(),
+                                    is_pinned: false,
+                                    pinned_index: None,
+                                    pinned_total: total_pins,
+                                    running: true,
+                                    team_ids: app_rclick.team_ids.clone(),
+                                    anchor_local: resolved,
+                                },
+                                cx,
+                            );
+                        });
                     }
                 });
 
@@ -2088,7 +2319,6 @@ impl DeskbarView {
             running_col = running_col.child(row);
         }
 
-        let _ = cx;
         let mut rail = div()
             .id("renku-deskbar-v")
             .track_focus(&self.focus_handle)
@@ -2109,20 +2339,21 @@ impl DeskbarView {
             .flex()
             .flex_col()
             .on_mouse_down(MouseButton::Left, {
-                let sh = self.shared.clone();
+                let m = self.model.clone();
                 move |_, _, cx| {
-                    let mut st = sh.borrow_mut();
-                    if st.is_popover_open() {
-                        let _ = st.hover_ctrl.dismiss();
-                        st.hide_popover(cx);
-                    }
+                    m.update(cx, |st, cx| {
+                        if st.is_popover_open() {
+                            let _ = st.hover_ctrl.dismiss();
+                            st.hide_popover(cx);
+                        }
+                    });
                 }
             })
             .on_hover({
-                let sh = self.shared.clone();
-                move |hovering: &bool, _, _| {
+                let m = self.model.clone();
+                move |hovering: &bool, _, cx| {
                     if !*hovering {
-                        sh.borrow_mut().hover_ctrl.on_icon_leave();
+                        m.update(cx, |st, _| st.hover_ctrl.on_icon_leave());
                     }
                 }
             });
@@ -2148,7 +2379,7 @@ impl DeskbarView {
 
 impl Render for DeskbarView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let horizontal = self.shared.borrow().settings.position.is_horizontal();
+        let horizontal = self.model.read(cx).settings.position.is_horizontal();
         if horizontal {
             self.render_horizontal(cx).into_any_element()
         } else {
@@ -2162,29 +2393,40 @@ impl Render for DeskbarView {
 /// 2. RenkuOS App Menu (with 6-Position visual switcher)
 /// 3. Right-Click Pin / Unpin / Reorder / Quit Context Menu
 struct PopoverView {
-    shared: Rc<RefCell<SharedState>>,
+    model: Entity<DeskbarModel>,
     focus_handle: FocusHandle,
+    _sub: Subscription,
 }
 
 impl PopoverView {
-    fn new(shared: Rc<RefCell<SharedState>>, cx: &mut Context<Self>) -> Self {
+    fn new(model: Entity<DeskbarModel>, cx: &mut Context<Self>) -> Self {
+        let _sub = cx.observe(&model, |_, _, cx| cx.notify());
         Self {
-            shared,
+            model,
             focus_handle: cx.focus_handle(),
+            _sub,
         }
     }
 
-    fn render_window_preview(&self, content: PreviewContent) -> gpui::AnyElement {
-        let st = self.shared.borrow();
-        let p = st.palette();
-        let tr_new = st.catalog.tr("New Window").to_string();
-        let tr_pin_label = if content.anchor.is_pinned {
-            st.catalog.tr("Unpin").to_string()
-        } else {
-            st.catalog.tr("Pin to Deskbar").to_string()
+    fn render_window_preview(
+        &self,
+        content: PreviewContent,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let (p, tr_new, tr_pin_label, tr_empty) = {
+            let st = self.model.read(cx);
+            let pin_label = if content.anchor.is_pinned {
+                st.catalog.tr("Unpin").to_string()
+            } else {
+                st.catalog.tr("Pin to Deskbar").to_string()
+            };
+            (
+                st.palette(),
+                st.catalog.tr("New Window").to_string(),
+                pin_label,
+                st.catalog.tr("No open windows").to_string(),
+            )
         };
-        let tr_empty = st.catalog.tr("No open windows").to_string();
-        drop(st);
 
         let mut cards_row = div()
             .w_full()
@@ -2262,16 +2504,16 @@ impl PopoverView {
                     .flex()
                     .flex_col()
                     .on_mouse_down(MouseButton::Left, {
-                        let sh = self.shared.clone();
+                        let m = self.model.clone();
                         move |_, _, cx| {
                             cx.stop_propagation();
                             bridge::focus_window(tok, ws_mask);
-                            let mut s = sh.borrow_mut();
-                            let _ = s.hover_ctrl.dismiss();
-                            s.hide_popover(cx);
+                            m.update(cx, |s, cx| {
+                                let _ = s.hover_ctrl.dismiss();
+                                s.hide_popover(cx);
+                            });
                         }
                     })
-                    // Authentic Haiku/Concept C window title bar + close button
                     .child(
                         div()
                             .w_full()
@@ -2305,14 +2547,12 @@ impl PopoverView {
                                     .items_center()
                                     .justify_center()
                                     .on_mouse_down(MouseButton::Left, {
-                                        let sh = self.shared.clone();
-                                        let anchor_clone = content.anchor.clone();
+                                        let m = self.model.clone();
                                         move |_, _, cx| {
                                             cx.stop_propagation();
-                                            bridge::close_window(tok);
-                                            let mut s = sh.borrow_mut();
-                                            s.refresh_teams();
-                                            s.open_preview_popover(anchor_clone.clone(), cx);
+                                            m.update(cx, |s, cx| {
+                                                s.close_preview_window_card(tok, cx);
+                                            });
                                         }
                                     })
                                     .child(
@@ -2352,7 +2592,7 @@ impl PopoverView {
                     .text_size(px(12.0))
                     .text_color(rgb(p.text))
                     .on_mouse_down(MouseButton::Left, {
-                        let sh = self.shared.clone();
+                        let m = self.model.clone();
                         move |_, _, cx| {
                             cx.stop_propagation();
                             if !anchor_new.path.is_empty() {
@@ -2360,9 +2600,10 @@ impl PopoverView {
                             } else if !anchor_new.signature.is_empty() {
                                 let _ = bridge::launch_signature(&anchor_new.signature);
                             }
-                            let mut s = sh.borrow_mut();
-                            let _ = s.hover_ctrl.dismiss();
-                            s.hide_popover(cx);
+                            m.update(cx, |s, cx| {
+                                let _ = s.hover_ctrl.dismiss();
+                                s.hide_popover(cx);
+                            });
                         }
                     })
                     .child(SharedString::from(tr_new)),
@@ -2379,24 +2620,22 @@ impl PopoverView {
                     .text_size(px(12.0))
                     .text_color(rgb(p.text))
                     .on_mouse_down(MouseButton::Left, {
-                        let sh = self.shared.clone();
+                        let m = self.model.clone();
                         move |_, _, cx| {
                             cx.stop_propagation();
-                            let mut s = sh.borrow_mut();
-                            if anchor_pin.is_pinned {
-                                s.pinned_store
-                                    .unpin(&anchor_pin.signature, &anchor_pin.path);
-                            } else {
-                                s.pinned_store.pin(PinnedApp {
-                                    signature: anchor_pin.signature.clone(),
-                                    path: anchor_pin.path.clone(),
-                                    display_name: anchor_pin.app_name.clone(),
-                                });
-                            }
-                            s.save_pins();
-                            s.refresh_teams();
-                            let _ = s.hover_ctrl.dismiss();
-                            s.hide_popover(cx);
+                            m.update(cx, |s, cx| {
+                                if anchor_pin.is_pinned {
+                                    s.pinned_store
+                                        .unpin(&anchor_pin.signature, &anchor_pin.path);
+                                } else {
+                                    s.pinned_store.pin(PinnedApp {
+                                        signature: anchor_pin.signature.clone(),
+                                        path: anchor_pin.path.clone(),
+                                        display_name: anchor_pin.app_name.clone(),
+                                    });
+                                }
+                                s.commit_pin_mutation(true, cx);
+                            });
                         }
                     })
                     .child(SharedString::from(tr_pin_label)),
@@ -2413,9 +2652,9 @@ impl PopoverView {
             .flex_col()
             .justify_between()
             .on_hover({
-                let sh = self.shared.clone();
-                move |hovering: &bool, _, _| {
-                    sh.borrow_mut().hover_ctrl.on_popover_hover(*hovering);
+                let m = self.model.clone();
+                move |hovering: &bool, _, cx| {
+                    m.update(cx, |s, _| s.hover_ctrl.on_popover_hover(*hovering));
                 }
             })
             .child(cards_row)
@@ -2481,13 +2720,15 @@ impl PopoverView {
                 );
 
             if interactive {
-                let sh_back = self.shared.clone();
+                let m_back = self.model.clone();
                 back_row = back_row
                     .cursor_pointer()
                     .hover(|s| s.bg(rgba(p.btn_hover_rgba)))
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                         cx.stop_propagation();
-                        sh_back.borrow_mut().close_menu_folder(section, cx);
+                        m_back.update(cx, |s, cx| {
+                            s.close_menu_folder(section, cx);
+                        });
                     });
             }
 
@@ -2541,18 +2782,15 @@ impl PopoverView {
                 if entry.is_folder {
                     if interactive {
                         let folder_name = entry.name.clone();
-                        let sh = self.shared.clone();
+                        let m = self.model.clone();
                         row = row
                             .cursor_pointer()
                             .hover(|s| s.bg(rgba(p.btn_hover_rgba)))
                             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                 cx.stop_propagation();
-                                sh.borrow_mut().open_menu_folder(
-                                    section,
-                                    folder_name.clone(),
-                                    None,
-                                    cx,
-                                );
+                                m.update(cx, |s, cx| {
+                                    s.open_menu_folder(section, folder_name.clone(), None, cx);
+                                });
                             });
                     }
                     let folder_icon = if let Some(ic) = icon_opt {
@@ -2606,14 +2844,14 @@ impl PopoverView {
                 } else {
                     if interactive {
                         let path = entry.path.clone();
-                        let sh = self.shared.clone();
+                        let m = self.model.clone();
                         row = row
                             .cursor_pointer()
                             .hover(|s| s.bg(rgba(p.btn_hover_rgba)))
                             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                 cx.stop_propagation();
                                 let _ = bridge::launch_path(&path);
-                                sh.borrow_mut().hide_popover(cx);
+                                m.update(cx, |s, cx| s.hide_popover(cx));
                             });
                     }
                     if let Some(ic) = icon_opt {
@@ -2651,27 +2889,37 @@ impl PopoverView {
                     if interactive {
                         let path_pin = entry.path.clone();
                         let name_pin = entry.name.clone();
-                        let sh_pin = self.shared.clone();
+                        let m_pin = self.model.clone();
                         pin_btn = pin_btn
                             .cursor_pointer()
                             .hover(|s| s.bg(rgba(p.btn_active_rgba)))
                             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                 cx.stop_propagation();
-                                let mut s = sh_pin.borrow_mut();
-                                if is_pinned {
-                                    s.pinned_store.unpin("", &path_pin);
-                                } else {
-                                    let (sig, nm) = bridge::inspect_app_path(&path_pin)
-                                        .unwrap_or_else(|| (String::new(), name_pin.clone()));
-                                    s.pinned_store.pin(PinnedApp {
-                                        signature: sig,
-                                        path: path_pin.clone(),
-                                        display_name: nm,
-                                    });
-                                }
-                                s.save_pins();
-                                s.refresh_teams();
-                                s.notify_both(cx);
+                                let (sig, nm) = bridge::inspect_app_path(&path_pin)
+                                    .unwrap_or_else(|| (String::new(), name_pin.clone()));
+                                m_pin.update(cx, |s, cx| {
+                                    if is_pinned {
+                                        if !s.pinned_store.unpin(&sig, &path_pin) {
+                                            // Match by name if overlay symlink pointed elsewhere
+                                            if let Some(found) = s
+                                                .pinned_store
+                                                .apps()
+                                                .iter()
+                                                .find(|a| a.display_name.eq_ignore_ascii_case(&name_pin))
+                                                .cloned()
+                                            {
+                                                s.pinned_store.unpin(&found.signature, &found.path);
+                                            }
+                                        }
+                                    } else {
+                                        s.pinned_store.pin(PinnedApp {
+                                            signature: sig,
+                                            path: path_pin.clone(),
+                                            display_name: nm,
+                                        });
+                                    }
+                                    s.commit_pin_mutation(false, cx);
+                                });
                             });
                     }
 
@@ -2705,25 +2953,26 @@ impl PopoverView {
             .child(list_col);
 
         if interactive {
-            let sh = self.shared.clone();
+            let m = self.model.clone();
             scroll_wrap = scroll_wrap.on_scroll(move |ev: &ScrollEvent, _, cx| {
                 let dy = match ev.delta {
                     ScrollDelta::Lines(delta) => delta.y,
                     ScrollDelta::Pixels(delta) => f32::from(delta.y) / 24.0,
                 };
-                let mut s = sh.borrow_mut();
-                let cur = s.menu_nav.scroll_offset();
-                let next = if dy < -0.1 {
-                    (cur + 2).min(max_scroll)
-                } else if dy > 0.1 {
-                    cur.saturating_sub(2)
-                } else {
-                    cur
-                };
-                if next != cur {
-                    s.menu_nav.set_scroll_offset(next);
-                    s.notify_popover(cx);
-                }
+                m.update(cx, |s, cx| {
+                    let cur = s.menu_nav.scroll_offset();
+                    let next = if dy < -0.1 {
+                        (cur + 2).min(max_scroll)
+                    } else if dy > 0.1 {
+                        cur.saturating_sub(2)
+                    } else {
+                        cur
+                    };
+                    if next != cur {
+                        s.menu_nav.set_scroll_offset(next);
+                        cx.notify();
+                    }
+                });
             });
         }
 
@@ -2770,67 +3019,97 @@ impl PopoverView {
         section: MenuSection,
         anchor_local: ScreenRect,
         window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let mut st = self.shared.borrow_mut();
-        let p = st.palette();
-        let cur_pos = st.settings.position;
-        let always_on_top = st.settings.always_on_top;
-        let show_previews = st.settings.show_window_previews;
-        let tr_apps = st.catalog.tr("Applications").to_string();
-        let tr_prefs = st.catalog.tr("Preferences").to_string();
-        let tr_pos = st.catalog.tr("Position").to_string();
-        let tr_aot = st.catalog.tr("Always on top").to_string();
-        let tr_prev = st.catalog.tr("Window previews").to_string();
-        let tr_restart = st.catalog.tr("Restart").to_string();
-        let tr_shutdown = st.catalog.tr("Shut Down").to_string();
-        let pane_labels = MenuPaneLabels {
-            pin_short: st.catalog.tr("Pin").to_string(),
-            unpin_short: st.catalog.tr("Unpin").to_string(),
-            empty_folder: st.catalog.tr("Empty folder").to_string(),
-        };
-        let pos_labels: Vec<(DeskbarPosition, String)> = DeskbarPosition::ALL
-            .iter()
-            .map(|&pos| (pos, st.catalog.tr(pos.label_key()).to_string()))
-            .collect();
+        let (
+            p,
+            cur_pos,
+            always_on_top,
+            show_previews,
+            tr_apps,
+            tr_prefs,
+            tr_pos,
+            tr_aot,
+            tr_prev,
+            tr_restart,
+            tr_shutdown,
+            pane_labels,
+            pos_labels,
+            active_pane,
+            slide_render,
+            request_next_frame,
+        ) = self.model.update(cx, |st, _| {
+            let p = st.palette();
+            let cur_pos = st.settings.position;
+            let always_on_top = st.settings.always_on_top;
+            let show_previews = st.settings.show_window_previews;
+            let tr_apps = st.catalog.tr("Applications").to_string();
+            let tr_prefs = st.catalog.tr("Preferences").to_string();
+            let tr_pos = st.catalog.tr("Position").to_string();
+            let tr_aot = st.catalog.tr("Always on top").to_string();
+            let tr_prev = st.catalog.tr("Window previews").to_string();
+            let tr_restart = st.catalog.tr("Restart").to_string();
+            let tr_shutdown = st.catalog.tr("Shut Down").to_string();
+            let pane_labels = MenuPaneLabels {
+                pin_short: st.catalog.tr("Pin").to_string(),
+                unpin_short: st.catalog.tr("Unpin").to_string(),
+                empty_folder: st.catalog.tr("Empty folder").to_string(),
+            };
+            let pos_labels: Vec<(DeskbarPosition, String)> = DeskbarPosition::ALL
+                .iter()
+                .map(|&pos| (pos, st.catalog.tr(pos.label_key()).to_string()))
+                .collect();
 
-        let pinned_paths: Vec<String> = st
-            .pinned_store
-            .apps()
-            .iter()
-            .map(|a| a.path.clone())
-            .collect();
+            let mut active_pane: Option<PreparedMenuPane> = None;
+            let mut slide_render: Option<(renku_deskbar::menu::MenuSlidePose, PreparedMenuPane)> =
+                None;
+            let mut request_next_frame = false;
 
-        let mut active_pane: Option<PreparedMenuPane> = None;
-        let mut slide_render: Option<(renku_deskbar::menu::MenuSlidePose, PreparedMenuPane)> = None;
-        let mut request_next_frame = false;
+            if section != MenuSection::Position {
+                let current_snap = st.snapshot_active_menu_pane(section);
+                let prepared = st.prepare_menu_pane(&current_snap);
+                st.menu_nav.set_scroll_offset(prepared.scroll_offset);
+                active_pane = Some(prepared);
 
-        if section != MenuSection::Position {
-            let current_snap = st.snapshot_active_menu_pane(section);
-            let prepared = st.prepare_menu_pane(&current_snap, &pinned_paths);
-            st.menu_nav.set_scroll_offset(prepared.scroll_offset);
-            active_pane = Some(prepared);
-
-            let mut clear_slide = false;
-            if let Some(anim) = st.menu_slide.clone() {
-                let u = anim.frozen_progress.unwrap_or_else(|| {
-                    anim.started_at.elapsed().as_secs_f32() / MENU_SLIDE_DURATION_SECS
-                });
-                let pose = eval_menu_slide(anim.direction, u, MENU_PANE_WIDTH);
-                if pose.finished && anim.frozen_progress.is_none() {
-                    clear_slide = true;
-                } else {
-                    let out_pane = st.prepare_menu_pane(&anim.outgoing, &pinned_paths);
-                    slide_render = Some((pose, out_pane));
-                    if anim.frozen_progress.is_none() {
-                        request_next_frame = true;
+                let mut clear_slide = false;
+                if let Some(anim) = st.menu_slide.clone() {
+                    let u = anim.frozen_progress.unwrap_or_else(|| {
+                        anim.started_at.elapsed().as_secs_f32() / MENU_SLIDE_DURATION_SECS
+                    });
+                    let pose = eval_menu_slide(anim.direction, u, MENU_PANE_WIDTH);
+                    if pose.finished && anim.frozen_progress.is_none() {
+                        clear_slide = true;
+                    } else {
+                        let out_pane = st.prepare_menu_pane(&anim.outgoing);
+                        slide_render = Some((pose, out_pane));
+                        if anim.frozen_progress.is_none() {
+                            request_next_frame = true;
+                        }
                     }
                 }
+                if clear_slide {
+                    st.menu_slide = None;
+                }
             }
-            if clear_slide {
-                st.menu_slide = None;
-            }
-        }
-        drop(st);
+            (
+                p,
+                cur_pos,
+                always_on_top,
+                show_previews,
+                tr_apps,
+                tr_prefs,
+                tr_pos,
+                tr_aot,
+                tr_prev,
+                tr_restart,
+                tr_shutdown,
+                pane_labels,
+                pos_labels,
+                active_pane,
+                slide_render,
+                request_next_frame,
+            )
+        });
 
         if request_next_frame {
             window.request_animation_frame();
@@ -2838,7 +3117,7 @@ impl PopoverView {
 
         let make_tab = |id: &'static str, label: String, tab: MenuSection| {
             let active = section == tab;
-            let sh = self.shared.clone();
+            let m = self.model.clone();
             div()
                 .id(id)
                 .cursor_pointer()
@@ -2857,13 +3136,14 @@ impl PopoverView {
                 .text_color(rgb(if active { 0xFFFFFF } else { p.text }))
                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                     cx.stop_propagation();
-                    let mut s = sh.borrow_mut();
-                    s.reset_menu_navigation();
-                    s.popover = PopoverMode::RenkuMenu {
-                        section: tab,
-                        anchor_local,
-                    };
-                    s.notify_popover(cx);
+                    m.update(cx, |s, cx| {
+                        s.reset_menu_navigation();
+                        s.popover = PopoverMode::RenkuMenu {
+                            section: tab,
+                            anchor_local,
+                        };
+                        cx.notify();
+                    });
                 })
                 .child(SharedString::from(label))
         };
@@ -2887,7 +3167,6 @@ impl PopoverView {
             .overflow_hidden();
 
         if section == MenuSection::Position {
-            // 6-Position visual switcher grid + Deskbar toggles
             let mut pos_grid = div()
                 .w_full()
                 .flex()
@@ -2896,7 +3175,7 @@ impl PopoverView {
                 .gap(px(6.0));
             for (pos, label) in pos_labels {
                 let selected = pos == cur_pos;
-                let sh = self.shared.clone();
+                let m = self.model.clone();
                 pos_grid = pos_grid.child(
                     div()
                         .id(("db-pos-opt", pos.to_haiku_location() as usize))
@@ -2923,7 +3202,7 @@ impl PopoverView {
                         .gap(px(8.0))
                         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                             cx.stop_propagation();
-                            sh.borrow_mut().set_position(pos, true, cx);
+                            m.update(cx, |s, cx| s.set_position(pos, true, cx));
                         })
                         .child(
                             img(deskbar_icon_image(
@@ -2944,55 +3223,63 @@ impl PopoverView {
             }
             body = body.child(pos_grid);
 
-            // Inline Deskbar behavior toggles
-            let make_toggle = |id: &'static str, label: String, checked: bool, on_click: Box<dyn Fn(&mut App)>| {
-                div()
-                    .id(id)
-                    .cursor_pointer()
-                    .w_full()
-                    .h(px(32.0))
-                    .px(px(10.0))
-                    .mt(px(4.0))
-                    .rounded(px(6.0))
-                    .hover(|s| s.bg(rgba(p.btn_hover_rgba)))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                        cx.stop_propagation();
-                        on_click(cx);
-                    })
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(rgb(p.text))
-                            .child(SharedString::from(label)),
-                    )
-                    .child(
-                        div()
-                            .w(px(30.0))
-                            .h(px(16.0))
-                            .rounded(px(8.0))
-                            .bg(rgb(if checked { RENKU_BLUE_HEX } else { p.dim_icon }))
-                            .flex()
-                            .items_center()
-                            .px(px(2.0))
-                            .when(checked, |d| d.justify_end())
-                            .child(div().w(px(12.0)).h(px(12.0)).rounded(px(6.0)).bg(rgb(0xFFFFFF))),
-                    )
-            };
+            let make_toggle =
+                |id: &'static str, label: String, checked: bool, on_click: Box<dyn Fn(&mut App)>| {
+                    div()
+                        .id(id)
+                        .cursor_pointer()
+                        .w_full()
+                        .h(px(32.0))
+                        .px(px(10.0))
+                        .mt(px(4.0))
+                        .rounded(px(6.0))
+                        .hover(|s| s.bg(rgba(p.btn_hover_rgba)))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            cx.stop_propagation();
+                            on_click(cx);
+                        })
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(rgb(p.text))
+                                .child(SharedString::from(label)),
+                        )
+                        .child(
+                            div()
+                                .w(px(30.0))
+                                .h(px(16.0))
+                                .rounded(px(8.0))
+                                .bg(rgb(if checked { RENKU_BLUE_HEX } else { p.dim_icon }))
+                                .flex()
+                                .items_center()
+                                .px(px(2.0))
+                                .when(checked, |d| d.justify_end())
+                                .child(
+                                    div()
+                                        .w(px(12.0))
+                                        .h(px(12.0))
+                                        .rounded(px(6.0))
+                                        .bg(rgb(0xFFFFFF)),
+                                ),
+                        )
+                };
 
-            let sh_aot = self.shared.clone();
-            let sh_prev = self.shared.clone();
+            let m_aot = self.model.clone();
+            let m_prev = self.model.clone();
             body = body
                 .child(make_toggle(
                     "db-tog-aot",
                     tr_aot,
                     always_on_top,
                     Box::new(move |cx| {
-                        let next = !sh_aot.borrow().settings.always_on_top;
-                        sh_aot.borrow_mut().set_always_on_top(next, cx);
+                        m_aot.update(cx, |s, cx| {
+                            let next = !s.settings.always_on_top;
+                            s.set_always_on_top(next, cx);
+                        });
                     }),
                 ))
                 .child(make_toggle(
@@ -3000,10 +3287,11 @@ impl PopoverView {
                     tr_prev,
                     show_previews,
                     Box::new(move |cx| {
-                        let mut s = sh_prev.borrow_mut();
-                        s.settings.show_window_previews = !s.settings.show_window_previews;
-                        s.save_settings();
-                        s.notify_popover(cx);
+                        m_prev.update(cx, |s, cx| {
+                            s.settings.show_window_previews = !s.settings.show_window_previews;
+                            s.save_settings();
+                            cx.notify();
+                        });
                     }),
                 ));
         } else if let Some(in_pane) = active_pane {
@@ -3070,10 +3358,10 @@ impl PopoverView {
                     .items_center()
                     .gap(px(6.0))
                     .on_mouse_down(MouseButton::Left, {
-                        let sh = self.shared.clone();
+                        let m = self.model.clone();
                         move |_, _, cx| {
                             cx.stop_propagation();
-                            sh.borrow_mut().hide_popover(cx);
+                            m.update(cx, |s, cx| s.hide_popover(cx));
                             bridge::system_power(true);
                         }
                     })
@@ -3102,10 +3390,10 @@ impl PopoverView {
                     .items_center()
                     .gap(px(6.0))
                     .on_mouse_down(MouseButton::Left, {
-                        let sh = self.shared.clone();
+                        let m = self.model.clone();
                         move |_, _, cx| {
                             cx.stop_propagation();
-                            sh.borrow_mut().hide_popover(cx);
+                            m.update(cx, |s, cx| s.hide_popover(cx));
                             bridge::system_power(false);
                         }
                     })
@@ -3138,20 +3426,28 @@ impl PopoverView {
             .into_any_element()
     }
 
-    fn render_context_menu(&self, target: ContextMenuTarget) -> gpui::AnyElement {
-        let st = self.shared.borrow();
-        let p = st.palette();
-        let tr_open = st.catalog.tr("Open").to_string();
-        let tr_new = st.catalog.tr("New Window").to_string();
-        let tr_pin = if target.is_pinned {
-            st.catalog.tr("Unpin").to_string()
-        } else {
-            st.catalog.tr("Pin to Deskbar").to_string()
+    fn render_context_menu(
+        &self,
+        target: ContextMenuTarget,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let (p, tr_open, tr_new, tr_pin, tr_earlier, tr_later, tr_quit) = {
+            let st = self.model.read(cx);
+            let pin = if target.is_pinned {
+                st.catalog.tr("Unpin").to_string()
+            } else {
+                st.catalog.tr("Pin to Deskbar").to_string()
+            };
+            (
+                st.palette(),
+                st.catalog.tr("Open").to_string(),
+                st.catalog.tr("New Window").to_string(),
+                pin,
+                st.catalog.tr("Move Earlier").to_string(),
+                st.catalog.tr("Move Later").to_string(),
+                st.catalog.tr("Quit").to_string(),
+            )
         };
-        let tr_earlier = st.catalog.tr("Move Earlier").to_string();
-        let tr_later = st.catalog.tr("Move Later").to_string();
-        let tr_quit = st.catalog.tr("Quit").to_string();
-        drop(st);
 
         let make_row = |id: &'static str, label: String, danger: bool, action: Box<dyn Fn(&mut App)>| {
             div()
@@ -3203,21 +3499,20 @@ impl PopoverView {
                     .child(SharedString::from(target.name.clone())),
             );
 
-        // Open / Focus
-        let sh1 = self.shared.clone();
+        let m1 = self.model.clone();
         let t1 = target.clone();
         col = col.child(make_row(
             "db-ctx-open",
             tr_open,
             false,
             Box::new(move |cx| {
-                sh1.borrow_mut()
-                    .activate_or_launch_app(&t1.path, &t1.signature, &t1.team_ids, cx);
+                m1.update(cx, |s, cx| {
+                    s.activate_or_launch_app(&t1.path, &t1.signature, &t1.team_ids, cx);
+                });
             }),
         ));
 
-        // New Window
-        let sh2 = self.shared.clone();
+        let m2 = self.model.clone();
         let t2 = target.clone();
         col = col.child(make_row(
             "db-ctx-new",
@@ -3229,72 +3524,67 @@ impl PopoverView {
                 } else if !t2.signature.is_empty() {
                     let _ = bridge::launch_signature(&t2.signature);
                 }
-                sh2.borrow_mut().hide_popover(cx);
+                m2.update(cx, |s, cx| s.hide_popover(cx));
             }),
         ));
 
-        // Pin / Unpin
-        let sh3 = self.shared.clone();
+        let m3 = self.model.clone();
         let t3 = target.clone();
         col = col.child(make_row(
             "db-ctx-pin",
             tr_pin,
             false,
             Box::new(move |cx| {
-                let mut s = sh3.borrow_mut();
-                if t3.is_pinned {
-                    s.pinned_store.unpin(&t3.signature, &t3.path);
-                } else {
-                    s.pinned_store.pin(PinnedApp {
-                        signature: t3.signature.clone(),
-                        path: t3.path.clone(),
-                        display_name: t3.name.clone(),
-                    });
-                }
-                s.save_pins();
-                s.refresh_teams();
-                s.hide_popover(cx);
+                m3.update(cx, |s, cx| {
+                    if t3.is_pinned {
+                        s.pinned_store.unpin(&t3.signature, &t3.path);
+                    } else {
+                        s.pinned_store.pin(PinnedApp {
+                            signature: t3.signature.clone(),
+                            path: t3.path.clone(),
+                            display_name: t3.name.clone(),
+                        });
+                    }
+                    s.commit_pin_mutation(true, cx);
+                });
             }),
         ));
 
-        // Reorder actions for pinned items
         if let Some(idx) = target.pinned_index {
             if idx > 0 {
-                let sh_e = self.shared.clone();
+                let m_e = self.model.clone();
                 let te = target.clone();
                 col = col.child(make_row(
                     "db-ctx-earlier",
                     tr_earlier,
                     false,
                     Box::new(move |cx| {
-                        let mut s = sh_e.borrow_mut();
-                        s.pinned_store.shift_app(&te.signature, &te.path, -1);
-                        s.save_pins();
-                        s.refresh_teams();
-                        s.hide_popover(cx);
+                        m_e.update(cx, |s, cx| {
+                            s.pinned_store.shift_app(&te.signature, &te.path, -1);
+                            s.commit_pin_mutation(true, cx);
+                        });
                     }),
                 ));
             }
             if idx + 1 < target.pinned_total {
-                let sh_l = self.shared.clone();
+                let m_l = self.model.clone();
                 let tl = target.clone();
                 col = col.child(make_row(
                     "db-ctx-later",
                     tr_later,
                     false,
                     Box::new(move |cx| {
-                        let mut s = sh_l.borrow_mut();
-                        s.pinned_store.shift_app(&tl.signature, &tl.path, 1);
-                        s.save_pins();
-                        s.refresh_teams();
-                        s.hide_popover(cx);
+                        m_l.update(cx, |s, cx| {
+                            s.pinned_store.shift_app(&tl.signature, &tl.path, 1);
+                            s.commit_pin_mutation(true, cx);
+                        });
                     }),
                 ));
             }
         }
 
         if target.running {
-            let sh_q = self.shared.clone();
+            let m_q = self.model.clone();
             let teams = target.team_ids.clone();
             col = col.child(make_row(
                 "db-ctx-quit",
@@ -3304,9 +3594,11 @@ impl PopoverView {
                     for &tid in &teams {
                         bridge::quit_team(tid);
                     }
-                    let mut s = sh_q.borrow_mut();
-                    s.refresh_teams();
-                    s.hide_popover(cx);
+                    m_q.update(cx, |s, cx| {
+                        s.refresh_teams();
+                        s.hide_popover(cx);
+                        cx.notify();
+                    });
                 }),
             ));
         }
@@ -3316,46 +3608,45 @@ impl PopoverView {
 }
 
 impl Render for PopoverView {
-    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        let stale: Vec<Arc<RenderImage>> = {
-            let mut s = self.shared.borrow_mut();
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let stale: Vec<Arc<RenderImage>> = self.model.update(cx, |s, _| {
             std::mem::take(&mut s.stale_preview_images)
-        };
+        });
         for img in stale {
             let _ = window.drop_image(img);
         }
-        let mode = self.shared.borrow().popover.clone();
-        let sh_esc = self.shared.clone();
+        let mode = self.model.read(cx).popover.clone();
+        let m_esc = self.model.clone();
         let content: gpui::AnyElement = match mode {
             PopoverMode::Hidden => div().size_full().into_any_element(),
-            PopoverMode::WindowPreview(c) => self.render_window_preview(c),
+            PopoverMode::WindowPreview(c) => self.render_window_preview(c, cx),
             PopoverMode::RenkuMenu {
                 section,
                 anchor_local,
-            } => self.render_renku_menu(section, anchor_local, window),
-            PopoverMode::AppContext(target) => self.render_context_menu(target),
+            } => self.render_renku_menu(section, anchor_local, window, cx),
+            PopoverMode::AppContext(target) => self.render_context_menu(target, cx),
         };
         div()
             .id("db-popover-root")
             .track_focus(&self.focus_handle)
             .size_full()
-            .on_key_down(move |ev: &KeyDownEvent, _, cx| {
-                match ev.keystroke.key.as_str() {
-                    "escape" => {
-                        let mut s = sh_esc.borrow_mut();
+            .on_key_down(move |ev: &KeyDownEvent, _, cx| match ev.keystroke.key.as_str() {
+                "escape" => {
+                    m_esc.update(cx, |s, cx| {
                         let _ = s.hover_ctrl.dismiss();
                         s.hide_popover(cx);
-                    }
-                    "backspace" | "left" => {
-                        let mut s = sh_esc.borrow_mut();
+                    });
+                }
+                "backspace" | "left" => {
+                    m_esc.update(cx, |s, cx| {
                         if let PopoverMode::RenkuMenu { section, .. } = s.popover
                             && section != MenuSection::Position
                         {
                             s.close_menu_folder(section, cx);
                         }
-                    }
-                    _ => {}
+                    });
                 }
+                _ => {}
             })
             .child(content)
     }
@@ -3411,7 +3702,13 @@ fn main() {
         .and_then(|s| s.parse::<f32>().ok())
         .map(|v| v.clamp(0.0, 1.0));
 
-    let _guard = acquire_instance(pid_file_path(preview_mode)).ok();
+    let _guard = match acquire_instance(pid_file_path(preview_mode)) {
+        Ok(g) => Some(g),
+        Err(e) => {
+            eprintln!("[RenkuDeskbar] note: {e}");
+            None
+        }
+    };
 
     let signature = if preview_mode {
         "application/x-vnd.RenkuOS-Deskbar"
@@ -3424,6 +3721,14 @@ fn main() {
 
     let app = Application::with_platform(platform);
     app.run(move |cx: &mut App| {
+        // DB-H9: Unregister IPC filter and join watcher looper while BApplication is still alive!
+        cx.on_app_quit(|_cx| {
+            bridge::uninstall_deskbar_ipc();
+            bridge::stop_watcher();
+            async {}
+        })
+        .detach();
+
         let settings_path = DeskbarSettings::default_path();
         let mut settings = DeskbarSettings::load(&settings_path);
         if let Some(p) = pos_override {
@@ -3453,10 +3758,44 @@ fn main() {
         bridge::start_watcher();
         bridge::install_deskbar_ipc(settings.position, settings.expanded, settings.always_on_top);
 
-        // Window 0: Main Concept B Deskbar (all workspaces, accept-first-click, non-draggable,
-        // native compositor drop shadow)
         let bar_flags = deskbar_bar_flags(settings.always_on_top);
-        platform_for_run.set_next_window_flags(bar_flags);
+        let pop_flags = deskbar_popover_flags();
+
+        // Single GPUI-owned DeskbarModel created cleanly BEFORE either window opens
+        let model: Entity<DeskbarModel> = cx.new(|_| DeskbarModel {
+            platform: platform_for_run.clone(),
+            bar_handle: None,
+            popover_handle: None,
+            settings,
+            settings_path,
+            pinned_store,
+            pinned_path,
+            pinned_slots,
+            running_apps,
+            screen,
+            bar_rect,
+            popover_rect: None,
+            last_mouse_buttons: 0,
+            tray,
+            replicants: ReplicantTrayMetrics::default(),
+            last_tray_config: None,
+            force_dark,
+            catalog,
+            icon_cache: BoundedIconCache::new(MAX_APP_ICON_CACHE),
+            stale_preview_images: Vec::new(),
+            menu_apps: Vec::new(),
+            menu_prefs: Vec::new(),
+            menu_nav: MenuFolderNav::default(),
+            menu_slide: None,
+            hover_ctrl: HoverPreviewController::new(),
+            manual_preview_lock: false,
+            popover: PopoverMode::Hidden,
+            pin_drag: None,
+            last_tick: Instant::now(),
+            last_clock_refresh: Instant::now(),
+            last_apps_refresh: Instant::now(),
+        });
+
         let bar_opts = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                 point(px(bar_rect.x), px(bar_rect.y)),
@@ -3472,9 +3811,6 @@ fn main() {
             ..Default::default()
         };
 
-        // Window 1: Pre-warmed Reusable Floating Popover (starts hidden -> 0% idle CPU!,
-        // native compositor drop shadow)
-        let pop_flags = deskbar_popover_flags();
         let pop_opts = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                 point(px(100.0), px(100.0)),
@@ -3491,65 +3827,21 @@ fn main() {
         };
 
         cx.spawn(async move |cx| {
-            let shared_slot: Rc<RefCell<Option<Rc<RefCell<SharedState>>>>> =
-                Rc::new(RefCell::new(None));
-            let shared_slot_for_bar = shared_slot.clone();
-            let platform_for_bar = platform_for_run.clone();
-
             // Open Window 0 (Deskbar Bar)
-            platform_for_run.set_next_window_flags(bar_flags);
+            let model_for_bar = model.clone();
             let bar_task = cx.update(|cx| {
-                cx.open_window(bar_opts, move |window, cx| {
-                    // Placeholder popover handle populated right after Window 1 opens
-                    let placeholder_shared = Rc::new(RefCell::new(SharedState {
-                        platform: platform_for_bar.clone(),
-                        bar_handle: window.window_handle(),
-                        popover_handle: window.window_handle(),
-                        bar_entity: None,
-                        popover_entity: None,
-                        settings,
-                        settings_path,
-                        pinned_store,
-                        pinned_path,
-                        pinned_slots,
-                        running_apps,
-                        screen,
-                        bar_rect,
-                        popover_rect: None,
-                        last_mouse_buttons: 0,
-                        tray,
-                        replicants: ReplicantTrayMetrics::default(),
-                        last_tray_config: None,
-                        force_dark,
-                        catalog,
-                        icon_cache: HashMap::new(),
-                        stale_preview_images: Vec::new(),
-                        menu_apps: Vec::new(),
-                        menu_prefs: Vec::new(),
-                        menu_nav: MenuFolderNav::default(),
-                        menu_slide: None,
-                        hover_ctrl: HoverPreviewController::new(),
-                        manual_preview_lock: false,
-                        popover: PopoverMode::Hidden,
-                        pin_drag: None,
-                        last_tick: Instant::now(),
-                        last_clock_refresh: Instant::now(),
-                        last_apps_refresh: Instant::now(),
-                    }));
-                    *shared_slot_for_bar.borrow_mut() = Some(placeholder_shared.clone());
-                    cx.new(|cx| DeskbarView::new(placeholder_shared, window, cx))
+                platform_for_run.open_window_with_flags(bar_flags, bar_opts, cx, move |window, cx| {
+                    let bar_any = window.window_handle();
+                    model_for_bar.update(cx, |m, _| m.bar_handle = Some(bar_any));
+                    cx.new(|cx| DeskbarView::new(model_for_bar.clone(), window, cx))
                 })
             });
             let bar_handle = bar_task.await.expect("failed to open Deskbar bar window");
             platform_for_run.set_window_title(bar_handle.into(), "Deskbar");
-            let shared = shared_slot
-                .borrow()
-                .as_ref()
-                .expect("Deskbar shared state initialized")
-                .clone();
 
-            {
-                let st = shared.borrow();
+            // Initialize native Haiku BShelf replicant tray inside Window 0
+            cx.update(|cx| {
+                let st = model.read(cx);
                 let p = st.palette();
                 let vertical = st.settings.position.is_vertical();
                 let init_w = if vertical {
@@ -3572,127 +3864,127 @@ fn main() {
                     vertical,
                     !preview_mode,
                 );
-            }
-
-            cx.update(|cx| {
-                if let Ok(ent) = bar_handle.entity(cx) {
-                    shared.borrow_mut().bar_entity = Some(ent);
-                }
             });
 
             // Open Window 1 (Reusable Floating Popover — hidden immediately before Frame 1)
-            let shared_for_pop = shared.clone();
+            let model_for_pop = model.clone();
             let platform_for_pop = platform_for_run.clone();
-            platform_for_run.set_next_window_flags(pop_flags);
             let pop_task = cx.update(|cx| {
-                cx.open_window(pop_opts, move |window, cx| {
+                platform_for_run.open_window_with_flags(pop_flags, pop_opts, cx, move |window, cx| {
                     let pop_any = window.window_handle();
                     platform_for_pop.set_window_visible(pop_any, false);
-                    shared_for_pop.borrow_mut().popover_handle = pop_any;
-                    cx.new(|cx| PopoverView::new(shared_for_pop.clone(), cx))
+                    model_for_pop.update(cx, |m, _| m.popover_handle = Some(pop_any));
+                    cx.new(|cx| PopoverView::new(model_for_pop.clone(), cx))
                 })
             });
-            let pop_handle = pop_task
+            let _pop_handle = pop_task
                 .await
                 .expect("failed to open Deskbar popover window");
 
+            // Optional deterministic audit/preview startup hooks (`--open-preview` / `--open-menu`)
             cx.update(|cx| {
-                if let Ok(ent) = pop_handle.entity(cx) {
-                    shared.borrow_mut().popover_entity = Some(ent);
-                }
-
-                // Optional deterministic audit/preview startup hooks (`--open-preview` / `--open-menu`)
                 if let Some(target_name) = open_preview_app {
-                    let mut st = shared.borrow_mut();
-                    let target_lower = target_name.to_ascii_lowercase();
-                    let mut found_anchor: Option<PreviewAnchor> = None;
-                    for (idx, slot) in st.pinned_slots.iter().enumerate() {
-                        if slot.running
-                            && (target_lower == "any"
-                                || slot
-                                    .app
-                                    .display_name
-                                    .to_ascii_lowercase()
-                                    .contains(&target_lower))
-                        {
-                            let anchor_local = if st.settings.position.is_horizontal() {
-                                ScreenRect::new(199.0 + (idx as f32) * 42.0, 3.0, 38.0, 38.0)
-                            } else {
-                                ScreenRect::new(8.0, 108.0 + ((idx / 4) as f32) * 42.0, 172.0, 38.0)
-                            };
-                            found_anchor = Some(PreviewAnchor {
-                                signature: slot.app.signature.clone(),
-                                path: slot.app.path.clone(),
-                                app_name: slot.app.display_name.clone(),
-                                is_pinned: true,
-                                team_ids: slot.team_ids.clone(),
-                                anchor_local,
-                            });
-                            break;
-                        }
-                    }
-                    if found_anchor.is_none() {
-                        let pin_count = st.pinned_slots.len();
-                        for (idx, app) in st.running_apps.iter().enumerate() {
-                            if target_lower == "any"
-                                || app.name.to_ascii_lowercase().contains(&target_lower)
+                    model.update(cx, |st, cx| {
+                        let target_lower = target_name.to_ascii_lowercase();
+                        let mut found_anchor: Option<PreviewAnchor> = None;
+                        for (idx, slot) in st.pinned_slots.iter().enumerate() {
+                            if slot.running
+                                && (target_lower == "any"
+                                    || slot
+                                        .app
+                                        .display_name
+                                        .to_ascii_lowercase()
+                                        .contains(&target_lower))
                             {
                                 let anchor_local = if st.settings.position.is_horizontal() {
-                                    ScreenRect::new(
-                                        199.0
-                                            + (pin_count as f32) * 42.0
-                                            + 14.0
-                                            + (idx as f32) * 140.0,
-                                        5.0,
-                                        134.0,
-                                        34.0,
-                                    )
+                                    ScreenRect::new(199.0 + (idx as f32) * 42.0, 3.0, 38.0, 38.0)
                                 } else {
-                                    ScreenRect::new(6.0, 190.0 + (idx as f32) * 34.0, 174.0, 30.0)
+                                    ScreenRect::new(
+                                        8.0,
+                                        108.0 + ((idx / 4) as f32) * 42.0,
+                                        172.0,
+                                        38.0,
+                                    )
                                 };
                                 found_anchor = Some(PreviewAnchor {
-                                    signature: app.signature.clone(),
-                                    path: app.path.clone(),
-                                    app_name: app.name.clone(),
-                                    is_pinned: false,
-                                    team_ids: app.team_ids.clone(),
+                                    signature: slot.app.signature.clone(),
+                                    path: slot.app.path.clone(),
+                                    app_name: slot.app.display_name.clone(),
+                                    is_pinned: true,
+                                    team_ids: slot.team_ids.clone(),
                                     anchor_local,
                                 });
                                 break;
                             }
                         }
-                    }
-                    if let Some(a) = found_anchor {
-                        st.manual_preview_lock = true;
-                        st.hover_ctrl.force_open(a.clone());
-                        st.open_preview_popover(a, cx);
-                    }
-                } else if let Some((start_section, folder_path)) = open_menu_start {
-                    let mut st = shared.borrow_mut();
-                    st.toggle_renku_menu(ScreenRect::new(8.0, 4.0, 104.0, 36.0), cx);
-                    if let PopoverMode::RenkuMenu {
-                        ref mut section, ..
-                    } = st.popover
-                    {
-                        *section = start_section;
-                    }
-                    let last_idx = folder_path.len().saturating_sub(1);
-                    for (idx, seg) in folder_path.into_iter().enumerate() {
-                        if idx == last_idx && menu_slide_progress.is_some() {
-                            st.open_menu_folder(start_section, seg, menu_slide_progress, cx);
-                        } else {
-                            st.menu_nav.enter_folder(seg);
+                        if found_anchor.is_none() {
+                            let pin_count = st.pinned_slots.len();
+                            for (idx, app) in st.running_apps.iter().enumerate() {
+                                if target_lower == "any"
+                                    || app.name.to_ascii_lowercase().contains(&target_lower)
+                                {
+                                    let anchor_local = if st.settings.position.is_horizontal() {
+                                        ScreenRect::new(
+                                            199.0
+                                                + (pin_count as f32) * 42.0
+                                                + 14.0
+                                                + (idx as f32) * 140.0,
+                                            5.0,
+                                            134.0,
+                                            34.0,
+                                        )
+                                    } else {
+                                        ScreenRect::new(
+                                            6.0,
+                                            190.0 + (idx as f32) * 34.0,
+                                            174.0,
+                                            30.0,
+                                        )
+                                    };
+                                    found_anchor = Some(PreviewAnchor {
+                                        signature: app.signature.clone(),
+                                        path: app.path.clone(),
+                                        app_name: app.name.clone(),
+                                        is_pinned: false,
+                                        team_ids: app.team_ids.clone(),
+                                        anchor_local,
+                                    });
+                                    break;
+                                }
+                            }
                         }
-                    }
-                    st.notify_both(cx);
+                        if let Some(a) = found_anchor {
+                            st.manual_preview_lock = true;
+                            st.hover_ctrl.force_open(a.clone());
+                            st.open_preview_popover(a, cx);
+                        }
+                    });
+                } else if let Some((start_section, folder_path)) = open_menu_start {
+                    model.update(cx, |st, cx| {
+                        st.toggle_renku_menu(ScreenRect::new(8.0, 4.0, 104.0, 36.0), cx);
+                        if let PopoverMode::RenkuMenu {
+                            ref mut section, ..
+                        } = st.popover
+                        {
+                            *section = start_section;
+                        }
+                        let last_idx = folder_path.len().saturating_sub(1);
+                        for (idx, seg) in folder_path.into_iter().enumerate() {
+                            if idx == last_idx && menu_slide_progress.is_some() {
+                                st.open_menu_folder(start_section, seg, menu_slide_progress, cx);
+                            } else {
+                                st.menu_nav.enter_folder(seg);
+                            }
+                        }
+                        cx.notify();
+                    });
                 }
             });
         })
         .detach();
     });
 
-    // Note: `app.run(...)` drops RenkuPlatform & shuts down BApplication before
-    // returning, so never call app_server APIs (`keep_window_previews`) after it!
+    // Idempotent fallback cleanup if on_app_quit did not trigger (e.g., abnormal exit)
     bridge::stop_watcher();
 }
 
@@ -3774,5 +4066,21 @@ mod tests {
             ))
         );
         assert_eq!(parse_open_menu_arg("--other"), None);
+    }
+
+    #[test]
+    fn bounded_icon_cache_enforces_cap_and_ignores_empty_keys() {
+        let mut cache = BoundedIconCache::new(3);
+        let dummy = || bgra_to_render_image(1, 1, vec![0, 0, 0, 255]).unwrap();
+        cache.insert(String::new(), dummy());
+        assert_eq!(cache.len(), 0);
+        for i in 0..5 {
+            cache.insert(format!("app-{i}"), dummy());
+        }
+        assert_eq!(cache.len(), 3);
+        assert!(cache.get("app-0").is_none());
+        assert!(cache.get("app-1").is_none());
+        assert!(cache.get("app-2").is_some());
+        assert!(cache.get("app-4").is_some());
     }
 }

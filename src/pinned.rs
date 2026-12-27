@@ -6,11 +6,14 @@
 
 #![forbid(unsafe_code)]
 
-use crate::position::atomic_write_private;
+use renku_kit::{atomic_write_private, read_bounded_file_nofollow, user_home_dir};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::fs;
 use std::path::{Path, PathBuf};
+
+/// Maximum number of pinned applications permitted in `PinnedStore`.
+pub const MAX_PINNED_APPS: usize = 64;
+const MAX_PINNED_JSON_BYTES: usize = 256 * 1024;
 
 /// System/shell signatures excluded from the user-facing running apps list
 /// (matches Deskbar's own team filtering plus RenkuOS shell overlays).
@@ -103,11 +106,7 @@ pub struct PinnedStore {
 
 impl PinnedStore {
     pub fn default_path() -> PathBuf {
-        if let Ok(home) = std::env::var("HOME") {
-            PathBuf::from(home).join("config/settings/RenkuDeskbar/pinned.json")
-        } else {
-            PathBuf::from("/boot/home/config/settings/RenkuDeskbar/pinned.json")
-        }
+        user_home_dir("/boot/home").join("config/settings/RenkuDeskbar/pinned.json")
     }
 
     pub fn from_apps(apps: Vec<PinnedApp>) -> Self {
@@ -167,7 +166,7 @@ impl PinnedStore {
     }
 
     pub fn load_or_default(path: &Path) -> Self {
-        if let Ok(raw) = fs::read_to_string(path)
+        if let Ok(raw) = read_bounded_file_nofollow(path, MAX_PINNED_JSON_BYTES)
             && let Ok(parsed) = serde_json::from_str::<PinnedFile>(&raw)
         {
             return Self::from_apps(parsed.apps);
@@ -189,11 +188,19 @@ impl PinnedStore {
     }
 
     pub fn is_pinned(&self, signature: &str, path: &str) -> bool {
-        self.apps.iter().any(|a| a.matches_team(signature, path))
+        self.index_of(signature, path).is_some()
     }
 
-    /// Appends `app` if not already pinned. Returns `true` when newly added.
+    pub fn index_of(&self, signature: &str, path: &str) -> Option<usize> {
+        self.apps.iter().position(|a| a.matches_team(signature, path))
+    }
+
+    /// Appends `app` if not already pinned and below `MAX_PINNED_APPS`.
+    /// Returns `true` when newly added.
     pub fn pin(&mut self, app: PinnedApp) -> bool {
+        if self.apps.len() >= MAX_PINNED_APPS {
+            return false;
+        }
         if app.path.trim().is_empty() && app.signature.trim().is_empty() {
             return false;
         }
@@ -253,7 +260,7 @@ pub fn merge_pinned_and_running(
         let mut active_title = String::new();
 
         for t in running {
-            if is_hidden_shell_signature(&t.signature) {
+            if matched_teams.contains(&t.team_id) || is_hidden_shell_signature(&t.signature) {
                 continue;
             }
             if pin.matches_team(&t.signature, &t.path) {
@@ -413,6 +420,48 @@ mod tests {
         store.save(&path).expect("save succeeds");
         let reloaded = PinnedStore::load_or_default(&path);
         assert_eq!(reloaded.apps(), store.apps());
-        let _ = fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pinned_store_caps_pins_at_max_and_never_matches_one_team_twice() {
+        let mut store = PinnedStore::default();
+        for i in 0..80 {
+            let ok = store.pin(sample_app(&format!("application/x-vnd.Test-{i}"), &format!("App{i}")));
+            if i < 64 {
+                assert!(ok);
+            } else {
+                assert!(!ok, "pin cap of 64 must be enforced");
+            }
+        }
+        assert_eq!(store.apps().len(), 64);
+
+        // Two pins that can both match the same running team (one via sig, one via path)
+        let dup_store = PinnedStore {
+            apps: vec![
+                PinnedApp {
+                    signature: "application/x-vnd.Haiku-Terminal".into(),
+                    path: "/other/path".into(),
+                    display_name: "TerminalA".into(),
+                },
+                PinnedApp {
+                    signature: String::new(),
+                    path: "/boot/system/apps/Terminal".into(),
+                    display_name: "TerminalB".into(),
+                },
+            ],
+        };
+        let teams = vec![RunningTeam {
+            team_id: 99,
+            signature: "application/x-vnd.Haiku-Terminal".into(),
+            path: "/boot/system/apps/Terminal".into(),
+            name: "Terminal".into(),
+            window_count: 1,
+            is_active: true,
+            active_window_title: "Terminal".into(),
+        }];
+        let (slots, _) = merge_pinned_and_running(&dup_store, &teams);
+        assert!(slots[0].running);
+        assert!(!slots[1].running, "a team must never be claimed by two pinned slots");
     }
 }

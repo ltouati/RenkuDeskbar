@@ -6,9 +6,11 @@
 
 #![forbid(unsafe_code)]
 
+use renku_kit::{read_bounded_file_nofollow, safe_locale_code};
 use std::collections::HashMap;
-use std::fs;
 use std::path::Path;
+
+const MAX_CATKEYS_BYTES: usize = 64 * 1024;
 
 const EMBED_EN: &str = include_str!("../data/locale/catalogs/en.catkeys");
 const EMBED_FR: &str = include_str!("../data/locale/catalogs/fr.catkeys");
@@ -44,7 +46,7 @@ impl Catalog {
             ),
         ];
         for p in &disk_paths {
-            if let Ok(raw) = fs::read_to_string(Path::new(p)) {
+            if let Ok(raw) = read_bounded_file_nofollow(Path::new(p), MAX_CATKEYS_BYTES) {
                 let parsed = parse_catkeys(&raw);
                 if !parsed.is_empty() {
                     return Self {
@@ -82,10 +84,11 @@ impl Catalog {
         let mo_keys = [
             "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
         ];
+        let month_clamped = month_1_12.clamp(1, 12);
         let wd = self.tr(wd_keys[(weekday_sun0 as usize) % 7]);
-        let mo = self.tr(mo_keys[month_1_12.saturating_sub(1).min(11) as usize]);
+        let mo = self.tr(mo_keys[(month_clamped - 1) as usize]);
         if self.lang == "ja" {
-            format!("{month_1_12}/{day}({wd})")
+            format!("{month_clamped}/{day}({wd})")
         } else {
             format!("{wd} {day} {mo}")
         }
@@ -93,13 +96,11 @@ impl Catalog {
 }
 
 fn normalize_lang(raw: &str) -> String {
-    let base = raw
-        .split(['.', '@', '_', '-'])
-        .next()
-        .unwrap_or("en")
-        .to_ascii_lowercase();
-    match base.as_str() {
-        "fr" | "de" | "es" | "ja" => base,
+    match safe_locale_code(raw).as_str() {
+        "fr" => "fr".to_string(),
+        "de" => "de".to_string(),
+        "es" => "es".to_string(),
+        "ja" => "ja".to_string(),
         _ => "en".to_string(),
     }
 }
@@ -142,5 +143,10 @@ mod tests {
         assert_eq!(Catalog::for_locale("en").format_short_date(6, 26, 12), "Sat 26 Dec");
         assert_eq!(Catalog::for_locale("fr").format_short_date(6, 26, 12), "sam. 26 déc.");
         assert_eq!(Catalog::for_locale("ja").format_short_date(6, 26, 12), "12/26(土)");
+        // L-3: out-of-range months must clamp to 1..=12 in Japanese format
+        assert_eq!(Catalog::for_locale("ja").format_short_date(6, 26, 0), "1/26(土)");
+        assert_eq!(Catalog::for_locale("ja").format_short_date(6, 26, 99), "12/26(土)");
+        // SH-H4/M-8: locale path traversal must safely normalize to "en"
+        assert_eq!(Catalog::for_locale("../../etc/passwd").lang(), "en");
     }
 }

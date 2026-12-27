@@ -7,9 +7,11 @@
 
 #![forbid(unsafe_code)]
 
+use renku_kit::{atomic_write_private, read_bounded_file_nofollow, user_home_dir};
 use serde::{Deserialize, Serialize};
-use std::fs;
 use std::path::{Path, PathBuf};
+
+const MAX_SETTINGS_JSON_BYTES: usize = 64 * 1024;
 
 /// Horizontal Concept B bar height in logical pixels.
 pub const HORIZONTAL_BAR_HEIGHT: f32 = 44.0;
@@ -189,15 +191,11 @@ impl Default for DeskbarSettings {
 
 impl DeskbarSettings {
     pub fn default_path() -> PathBuf {
-        if let Ok(home) = std::env::var("HOME") {
-            PathBuf::from(home).join("config/settings/RenkuDeskbar/settings.json")
-        } else {
-            PathBuf::from("/boot/home/config/settings/RenkuDeskbar/settings.json")
-        }
+        user_home_dir("/boot/home").join("config/settings/RenkuDeskbar/settings.json")
     }
 
     pub fn load(path: &Path) -> Self {
-        fs::read_to_string(path)
+        read_bounded_file_nofollow(path, MAX_SETTINGS_JSON_BYTES)
             .ok()
             .and_then(|raw| serde_json::from_str::<Self>(&raw).ok())
             .unwrap_or_default()
@@ -343,44 +341,6 @@ pub fn compute_popover_rect(
         pw,
         ph,
     )
-}
-
-/// Atomically writes `data` to `path` via a sibling temporary file with `0600`
-/// permissions (rejecting symlink target overwrites).
-pub(crate) fn atomic_write_private(path: &Path, data: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create_dir_all failed: {e}"))?;
-    }
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && meta.file_type().is_symlink()
-    {
-        return Err(format!("refusing to overwrite symlink {}", path.display()));
-    }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&tmp)
-            .map_err(|e| format!("open temp failed: {e}"))?;
-        file.write_all(data)
-            .map_err(|e| format!("write temp failed: {e}"))?;
-        file.sync_all().ok();
-    }
-    #[cfg(not(unix))]
-    {
-        fs::write(&tmp, data).map_err(|e| format!("write temp failed: {e}"))?;
-    }
-    fs::rename(&tmp, path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("rename temp failed: {e}")
-    })
 }
 
 #[cfg(test)]
@@ -550,6 +510,6 @@ mod tests {
         orig.save(&path).expect("save succeeds");
         let loaded = DeskbarSettings::load(&path);
         assert_eq!(loaded, orig);
-        let _ = fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

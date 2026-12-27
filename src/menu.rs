@@ -13,6 +13,8 @@ use std::path::PathBuf;
 
 /// Maximum folder nesting depth scanned in Deskbar menu trees.
 const MAX_MENU_DEPTH: usize = 6;
+/// Global cap on total menu entries scanned to bound UI-thread filesystem work.
+const MAX_MENU_ENTRIES: usize = 2000;
 
 /// Duration of the horizontal folder drill-down slide transition (seconds).
 pub const MENU_SLIDE_DURATION_SECS: f32 = 0.18;
@@ -53,6 +55,15 @@ pub struct MenuSlidePose {
 /// Evaluates an `EaseOutCubic` horizontal slide pose at normalized progress `u`
 /// in `0.0..=1.0` for a menu viewport of logical width `pane_w`.
 pub fn eval_menu_slide(direction: MenuSlideDirection, u: f32, pane_w: f32) -> MenuSlidePose {
+    if !u.is_finite() || !pane_w.is_finite() || pane_w <= 0.0 {
+        return MenuSlidePose {
+            outgoing_x: 0.0,
+            incoming_x: 0.0,
+            outgoing_alpha: 0.0,
+            incoming_alpha: 1.0,
+            finished: true,
+        };
+    }
     let clamped = u.clamp(0.0, 1.0);
     let finished = clamped >= 1.0;
     let eased = if finished {
@@ -145,21 +156,49 @@ impl MenuFolderNav {
     }
 }
 
+fn is_executable_file(path: &std::path::Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 fn scan_level(
     menu_dirs: &[PathBuf],
     flat_fallback_dirs: &[PathBuf],
     is_preference: bool,
     depth: usize,
     visited: &mut HashSet<PathBuf>,
+    budget: &mut usize,
 ) -> Vec<MenuAppEntry> {
+    if *budget == 0 {
+        return Vec::new();
+    }
     let mut folders: BTreeMap<String, (String, PathBuf, Vec<PathBuf>)> = BTreeMap::new();
     let mut apps: BTreeMap<String, MenuAppEntry> = BTreeMap::new();
 
     for dir in menu_dirs {
+        if *budget == 0 {
+            break;
+        }
         let Ok(entries) = fs::read_dir(dir) else {
             continue;
         };
         for entry in entries.flatten() {
+            if *budget == 0 {
+                break;
+            }
             let path = entry.path();
             let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_string) else {
                 continue;
@@ -167,10 +206,22 @@ fn scan_level(
             if name.starts_with('.') {
                 continue;
             }
-            let target = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            // Skip broken symlinks cleanly rather than surfacing dead entries
+            let Ok(target) = fs::canonicalize(&path) else {
+                continue;
+            };
             let key = name.to_ascii_lowercase();
             if target.is_dir() {
                 if depth < MAX_MENU_DEPTH {
+                    // Later overlay folder replaces any earlier app with the same name
+                    apps.remove(&key);
+                    let is_new = !folders.contains_key(&key);
+                    if is_new {
+                        if *budget == 0 {
+                            break;
+                        }
+                        *budget -= 1;
+                    }
                     let slot = folders
                         .entry(key)
                         .or_insert_with(|| (name.clone(), path.clone(), Vec::new()));
@@ -180,7 +231,16 @@ fn scan_level(
                         slot.2.push(target);
                     }
                 }
-            } else {
+            } else if target.is_file() {
+                // Later overlay app replaces any earlier folder with the same name
+                folders.remove(&key);
+                let is_new = !apps.contains_key(&key);
+                if is_new {
+                    if *budget == 0 {
+                        break;
+                    }
+                    *budget -= 1;
+                }
                 apps.insert(
                     key,
                     MenuAppEntry {
@@ -196,12 +256,19 @@ fn scan_level(
     }
 
     // Flat fallback directories (e.g. `/boot/system/apps`) contribute only direct
-    // executables so internal app bundle folders like `Pe/` are never exposed as menu folders.
+    // executables so internal app bundle folders like `Pe/` and non-executable
+    // data files are never exposed in the menu.
     for dir in flat_fallback_dirs {
+        if *budget == 0 {
+            break;
+        }
         let Ok(entries) = fs::read_dir(dir) else {
             continue;
         };
         for entry in entries.flatten() {
+            if *budget == 0 {
+                break;
+            }
             let path = entry.path();
             let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_string) else {
                 continue;
@@ -209,19 +276,28 @@ fn scan_level(
             if name.starts_with('.') {
                 continue;
             }
-            let target = fs::canonicalize(&path).unwrap_or(path);
-            if target.is_dir() {
+            let Ok(target) = fs::canonicalize(&path) else {
+                continue;
+            };
+            if !is_executable_file(&target) {
                 continue;
             }
             let key = name.to_ascii_lowercase();
-            if !folders.contains_key(&key) {
-                apps.entry(key).or_insert_with(|| MenuAppEntry {
-                    name,
-                    path: target.to_string_lossy().into_owned(),
-                    is_preference,
-                    is_folder: false,
-                    children: Vec::new(),
-                });
+            if !folders.contains_key(&key) && !apps.contains_key(&key) {
+                if *budget == 0 {
+                    break;
+                }
+                *budget -= 1;
+                apps.insert(
+                    key,
+                    MenuAppEntry {
+                        name,
+                        path: target.to_string_lossy().into_owned(),
+                        is_preference,
+                        is_folder: false,
+                        children: Vec::new(),
+                    },
+                );
             }
         }
     }
@@ -229,6 +305,7 @@ fn scan_level(
     let mut result = Vec::with_capacity(folders.len() + apps.len());
     // Folders first (alphabetically), then applications (alphabetically), so
     // folders like `Linux` are immediately discoverable at the top of the menu.
+    // Non-backtracking `visited` prevents exponential symlink DAG traversal.
     for (_key, (name, display_path, sub_dirs)) in folders {
         let mut child_dirs = Vec::new();
         for sd in sub_dirs {
@@ -236,14 +313,10 @@ fn scan_level(
                 child_dirs.push(sd);
             }
         }
-        let children = if child_dirs.is_empty() {
+        let children = if child_dirs.is_empty() || *budget == 0 {
             Vec::new()
         } else {
-            let ch = scan_level(&child_dirs, &[], is_preference, depth + 1, visited);
-            for sd in &child_dirs {
-                visited.remove(sd);
-            }
-            ch
+            scan_level(&child_dirs, &[], is_preference, depth + 1, visited, budget)
         };
         result.push(MenuAppEntry {
             name,
@@ -271,7 +344,15 @@ pub fn scan_menu_tree(
             visited.insert(canon);
         }
     }
-    scan_level(menu_dirs, flat_fallback_dirs, is_preference, 0, &mut visited)
+    let mut budget = MAX_MENU_ENTRIES;
+    scan_level(
+        menu_dirs,
+        flat_fallback_dirs,
+        is_preference,
+        0,
+        &mut visited,
+        &mut budget,
+    )
 }
 
 /// Scans Deskbar menu directories in priority order (later dirs win on duplicate
@@ -282,9 +363,7 @@ pub fn scan_menu_dirs(dirs: &[PathBuf], is_preference: bool) -> Vec<MenuAppEntry
 }
 
 pub fn load_system_applications() -> Vec<MenuAppEntry> {
-    let home = std::env::var("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("/boot/home"));
+    let home = renku_kit::user_home_dir("/boot/home");
     let menu_dirs = vec![
         PathBuf::from("/boot/system/data/deskbar/menu/Applications"),
         home.join("config/data/deskbar/menu/Applications"),
@@ -299,9 +378,7 @@ pub fn load_system_applications() -> Vec<MenuAppEntry> {
 }
 
 pub fn load_system_preferences() -> Vec<MenuAppEntry> {
-    let home = std::env::var("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("/boot/home"));
+    let home = renku_kit::user_home_dir("/boot/home");
     let menu_dirs = vec![
         PathBuf::from("/boot/system/data/deskbar/menu/Preferences"),
         home.join("config/data/deskbar/menu/Preferences"),
@@ -360,6 +437,15 @@ mod tests {
         fs::write(usr_menu.join("Linux/Google Chrome"), b"").unwrap();
         fs::write(usr_menu.join("Linux/Sub/NestedApp"), b"").unwrap();
         fs::write(fallback_apps.join("StyledEdit"), b"").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(
+                fallback_apps.join("StyledEdit"),
+                fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+        }
         fs::write(fallback_apps.join("Pe/Pe"), b"").unwrap();
 
         let entries = scan_menu_tree(&[sys_menu, usr_menu], &[fallback_apps], false);
@@ -472,5 +558,80 @@ mod tests {
         nav.reset();
         assert!(nav.is_at_root());
         assert_eq!(nav.scroll_offset(), 0);
+    }
+
+    #[test]
+    fn eval_menu_slide_handles_non_finite_inputs_without_nan_loop() {
+        let p1 = eval_menu_slide(MenuSlideDirection::ForwardLeft, f32::NAN, 300.0);
+        assert!(p1.finished);
+        assert!(p1.outgoing_x.is_finite() && p1.incoming_x.is_finite());
+        assert!(p1.outgoing_alpha.is_finite() && p1.incoming_alpha.is_finite());
+
+        let p2 = eval_menu_slide(MenuSlideDirection::BackRight, 0.5, f32::NAN);
+        assert!(p2.finished);
+        assert!(p2.outgoing_x.is_finite() && p2.incoming_x.is_finite());
+
+        let p3 = eval_menu_slide(MenuSlideDirection::ForwardLeft, f32::INFINITY, 300.0);
+        assert!(p3.finished);
+    }
+
+    #[test]
+    fn scan_menu_tree_bounds_symlink_dag_skips_broken_links_and_resolves_folder_app_collisions() {
+        let root = std::env::temp_dir().join(format!(
+            "renku_deskbar_menu_sec_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let sys_menu = root.join("sys_menu");
+        let usr_menu = root.join("usr_menu");
+        let shared_dir = root.join("shared");
+        let fallback_dir = root.join("fallback");
+        fs::create_dir_all(sys_menu.join("Conflict")).unwrap();
+        fs::create_dir_all(&usr_menu).unwrap();
+        fs::create_dir_all(&shared_dir).unwrap();
+        fs::create_dir_all(&fallback_dir).unwrap();
+
+        // System has folder "Conflict", user overrides with file "Conflict" -> must not duplicate!
+        fs::write(sys_menu.join("Conflict/Inner"), b"").unwrap();
+        fs::write(usr_menu.join("Conflict"), b"app").unwrap();
+
+        // Non-executable file in flat fallback must be skipped; executable kept
+        let non_exec = fallback_dir.join("README.txt");
+        fs::write(&non_exec, b"notes").unwrap();
+        let exec_app = fallback_dir.join("GoodApp");
+        fs::write(&exec_app, b"#!/bin/sh\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).unwrap();
+            fs::set_permissions(&exec_app, fs::Permissions::from_mode(0o755)).unwrap();
+            // Broken symlink must be skipped
+            std::os::unix::fs::symlink(root.join("does_not_exist"), usr_menu.join("BrokenLink"))
+                .unwrap();
+            // Shared directory symlinked into two branches must only be traversed once
+            fs::write(shared_dir.join("Leaf"), b"").unwrap();
+            std::os::unix::fs::symlink(&shared_dir, usr_menu.join("BranchA")).unwrap();
+            std::os::unix::fs::symlink(&shared_dir, usr_menu.join("BranchB")).unwrap();
+        }
+
+        let entries = scan_menu_tree(&[sys_menu, usr_menu], &[fallback_dir], false);
+        let conflict_count = entries.iter().filter(|e| e.name == "Conflict").count();
+        assert_eq!(conflict_count, 1, "folder/app overlay collision must not duplicate entries");
+        let conflict = entries.iter().find(|e| e.name == "Conflict").unwrap();
+        assert!(!conflict.is_folder, "later user app override must evict earlier folder");
+
+        assert!(entries.iter().all(|e| e.name != "BrokenLink"));
+        assert!(entries.iter().all(|e| e.name != "README.txt"));
+        assert!(entries.iter().any(|e| e.name == "GoodApp"));
+
+        #[cfg(unix)]
+        {
+            let a = entries.iter().find(|e| e.name == "BranchA").unwrap();
+            let b = entries.iter().find(|e| e.name == "BranchB").unwrap();
+            assert_eq!(a.children.len() + b.children.len(), 1, "DAG shared dir must not be scanned twice");
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

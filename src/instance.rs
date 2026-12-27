@@ -1,77 +1,90 @@
 // Copyright 2026, RenkuOS Contributors.
 // SPDX-License-Identifier: MIT
 
-//! Safe single-instance PID lock with `0600` permissions and `O_NOFOLLOW`
-//! symlink protection so multiple `RenkuDeskbar` launches cleanly replace or
-//! yield without racing.
+//! Safe single-instance exclusive lock under the user's private settings
+//! directory (`0700`), using `O_NOFOLLOW`, `0600` permissions, and kernel
+//! `File::try_lock()` (no unlink race on exit).
 
 #![forbid(unsafe_code)]
 
-use std::fs;
-use std::path::{Path, PathBuf};
+use renku_kit::{create_private_dir_all, user_home_dir};
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io::{Seek, SeekFrom, Write};
+use std::path::PathBuf;
 
 pub fn pid_file_path(preview_mode: bool) -> PathBuf {
     let name = if preview_mode {
-        "renku_deskbar_preview.pid"
+        "preview.lock"
     } else {
-        "renku_deskbar.pid"
+        "deskbar.lock"
     };
-    PathBuf::from("/tmp").join(name)
+    user_home_dir("/boot/home")
+        .join("config/settings/RenkuDeskbar")
+        .join(name)
 }
 
 pub struct InstanceGuard {
-    path: PathBuf,
+    _file: File,
 }
 
-impl Drop for InstanceGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
-}
-
-/// Acquires `path` atomically (refusing symlink targets) and returns a RAII
-/// cleanup guard.
+/// Acquires an exclusive non-blocking lock on `path` (refusing symlinks and
+/// non-regular files) and records the current PID while the guard is held.
+/// The kernel releases the lock automatically when `InstanceGuard` drops,
+/// avoiding inode-unlink races between concurrent launches.
 pub fn acquire_instance(path: PathBuf) -> Result<InstanceGuard, String> {
-    if let Ok(meta) = fs::symlink_metadata(&path)
-        && meta.file_type().is_symlink()
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
     {
-        return Err(format!("refusing to write symlink PID file {}", path.display()));
+        create_private_dir_all(parent).map_err(|e| format!("create lock dir failed: {e}"))?;
     }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    let pid_text = format!("{}\n", std::process::id());
-    write_private_file(&tmp, pid_text.as_bytes())?;
-    fs::rename(&tmp, &path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("rename PID file failed: {e}")
-    })?;
-    Ok(InstanceGuard { path })
-}
 
-fn write_private_file(path: &Path, data: &[u8]) -> Result<(), String> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true);
     #[cfg(unix)]
     {
-        use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)
-            .map_err(|e| format!("open failed: {e}"))?;
-        f.write_all(data).map_err(|e| format!("write failed: {e}"))?;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
-    #[cfg(not(unix))]
-    {
-        fs::write(path, data).map_err(|e| format!("write failed: {e}"))?;
+    let mut file = opts
+        .open(&path)
+        .map_err(|e| format!("open lock file failed: {e}"))?;
+
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("stat lock file failed: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("refusing non-regular lock file {}", path.display()));
     }
-    Ok(())
+
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => {
+            return Err(format!(
+                "another RenkuDeskbar instance already holds {}",
+                path.display()
+            ));
+        }
+        Err(TryLockError::Error(e)) => {
+            return Err(format!("lock file failed: {e}"));
+        }
+    }
+
+    let pid_text = format!("{}\n", std::process::id());
+    file.set_len(0)
+        .map_err(|e| format!("truncate lock file failed: {e}"))?;
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("seek lock file failed: {e}"))?;
+    file.write_all(pid_text.as_bytes())
+        .map_err(|e| format!("write PID failed: {e}"))?;
+    let _ = file.sync_all();
+
+    Ok(InstanceGuard { _file: file })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn acquires_and_cleans_up_pid_file_and_rejects_symlinks() {
@@ -83,17 +96,35 @@ mod tests {
         {
             let _guard = acquire_instance(pid_path.clone()).unwrap();
             assert!(pid_path.exists());
+            // Concurrent lock attempt while held must fail (DB-H5 flock exclusivity)
+            assert!(
+                acquire_instance(pid_path.clone()).is_err(),
+                "second acquire while lock is held must fail"
+            );
         }
-        assert!(!pid_path.exists());
+        // After dropping the first guard, a new instance can acquire cleanly
+        let _guard2 = acquire_instance(pid_path.clone()).expect("re-acquire after drop succeeds");
+        drop(_guard2);
 
         #[cfg(unix)]
         {
+            let symlink_lock = dir.join("symlink.lock");
             let target = dir.join("victim");
             fs::write(&target, b"keep").unwrap();
-            std::os::unix::fs::symlink(&target, &pid_path).unwrap();
-            assert!(acquire_instance(pid_path.clone()).is_err());
+            std::os::unix::fs::symlink(&target, &symlink_lock).unwrap();
+            assert!(acquire_instance(symlink_lock).is_err());
             assert_eq!(fs::read(&target).unwrap(), b"keep");
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pid_file_path_lives_under_private_user_settings_not_world_writable_tmp() {
+        let p = pid_file_path(false);
+        assert!(
+            !p.starts_with("/tmp"),
+            "lock path must not live in world-writable /tmp: {}",
+            p.display()
+        );
     }
 }
