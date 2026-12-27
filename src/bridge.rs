@@ -131,6 +131,7 @@ pub enum DeskbarIpcCommand {
     AutoRaise(bool),
     AutoHide(bool),
     ReloadSettings,
+    ShowPreferences,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -893,6 +894,24 @@ pub fn update_deskbar_ipc_state(position: DeskbarPosition, expanded: bool, alway
     let _ = (position, expanded, always_on_top);
 }
 
+pub fn decode_ipc_command(kind: i32, value: i32, flag: u8) -> Option<DeskbarIpcCommand> {
+    match kind {
+        1 => DeskbarPosition::from_haiku_location(value).map(|position| {
+            DeskbarIpcCommand::SetLocation {
+                position,
+                expanded: flag != 0,
+            }
+        }),
+        2 => Some(DeskbarIpcCommand::Expand(flag != 0)),
+        3 => Some(DeskbarIpcCommand::AlwaysOnTop(flag != 0)),
+        4 => Some(DeskbarIpcCommand::AutoRaise(flag != 0)),
+        5 => Some(DeskbarIpcCommand::AutoHide(flag != 0)),
+        6 => Some(DeskbarIpcCommand::ReloadSettings),
+        7 => Some(DeskbarIpcCommand::ShowPreferences),
+        _ => None,
+    }
+}
+
 pub fn poll_deskbar_ipc_command() -> Option<DeskbarIpcCommand> {
     #[cfg(target_os = "haiku")]
     {
@@ -901,20 +920,7 @@ pub fn poll_deskbar_ipc_command() -> Option<DeskbarIpcCommand> {
         if unsafe { sys::renku_db_ipc_poll_command(&mut raw) } == 0 {
             return None;
         }
-        match raw.kind {
-            1 => DeskbarPosition::from_haiku_location(raw.value).map(|position| {
-                DeskbarIpcCommand::SetLocation {
-                    position,
-                    expanded: raw.flag != 0,
-                }
-            }),
-            2 => Some(DeskbarIpcCommand::Expand(raw.flag != 0)),
-            3 => Some(DeskbarIpcCommand::AlwaysOnTop(raw.flag != 0)),
-            4 => Some(DeskbarIpcCommand::AutoRaise(raw.flag != 0)),
-            5 => Some(DeskbarIpcCommand::AutoHide(raw.flag != 0)),
-            6 => Some(DeskbarIpcCommand::ReloadSettings),
-            _ => None,
-        }
+        decode_ipc_command(raw.kind, raw.value, raw.flag)
     }
     #[cfg(not(target_os = "haiku"))]
     {
@@ -1121,6 +1127,26 @@ mod tests {
         let mut dark = base;
         dark.is_dark = !base.is_dark;
         assert!(!base.visually_equal(&dark, false));
+    }
+
+    #[test]
+    fn decode_ipc_command_maps_all_protocol_kinds_including_show_preferences() {
+        assert_eq!(
+            decode_ipc_command(1, 0, 1),
+            Some(DeskbarIpcCommand::SetLocation {
+                position: DeskbarPosition::Top,
+                expanded: true,
+            })
+        );
+        assert_eq!(decode_ipc_command(1, 99, 1), None);
+        assert_eq!(decode_ipc_command(2, 0, 0), Some(DeskbarIpcCommand::Expand(false)));
+        assert_eq!(decode_ipc_command(3, 0, 1), Some(DeskbarIpcCommand::AlwaysOnTop(true)));
+        assert_eq!(decode_ipc_command(4, 0, 1), Some(DeskbarIpcCommand::AutoRaise(true)));
+        assert_eq!(decode_ipc_command(5, 0, 0), Some(DeskbarIpcCommand::AutoHide(false)));
+        assert_eq!(decode_ipc_command(6, 0, 0), Some(DeskbarIpcCommand::ReloadSettings));
+        assert_eq!(decode_ipc_command(7, 0, 0), Some(DeskbarIpcCommand::ShowPreferences));
+        assert_eq!(decode_ipc_command(0, 0, 0), None);
+        assert_eq!(decode_ipc_command(8, 0, 0), None);
     }
 
     #[test]

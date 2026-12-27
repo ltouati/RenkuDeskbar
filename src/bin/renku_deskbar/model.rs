@@ -792,6 +792,11 @@ impl DeskbarModel {
                 DeskbarIpcCommand::ReloadSettings => {
                     self.reload_settings_from_disk(cx);
                 }
+                DeskbarIpcCommand::ShowPreferences => {
+                    self.hide_popover(cx);
+                    let _ =
+                        bridge::launch_path(renku_deskbar::autostart::RENKU_DESKBAR_PREFS_PATH);
+                }
             }
         }
 

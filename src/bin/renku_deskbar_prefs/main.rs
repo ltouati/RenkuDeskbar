@@ -23,16 +23,16 @@ use renku_deskbar::icons::{DeskbarIcon, deskbar_icon_image};
 use renku_deskbar::pinned::PinnedStore;
 use renku_deskbar::position::{DeskbarPosition, DeskbarSettings};
 use renku_kit::{
-    B_DARKEN_2_TINT, ButtonStyle, HaikuTheme, TabViewState, renku_box, renku_button,
-    renku_checkbox, renku_group_frame, renku_separator, renku_tab_view, tint_color,
+    B_DARKEN_2_TINT, ButtonStyle, ControlLookMetrics, HaikuTheme, TabViewState, renku_box,
+    renku_button, renku_checkbox, renku_group_frame, renku_separator, renku_tab_view, tint_color,
 };
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const PREFS_SIGNATURE: &str = "application/x-vnd.RenkuOS-DeskbarPrefs";
-const PREFS_WINDOW_WIDTH: f32 = 600.0;
-const PREFS_WINDOW_HEIGHT: f32 = 476.0;
+const MIN_PREFS_WINDOW_WIDTH: f32 = 600.0;
+const MIN_PREFS_WINDOW_HEIGHT: f32 = 510.0;
 const STATUS_ACTIVE_GREEN: u32 = 0x3FB950;
 const STATUS_CLASSIC_AMBER: u32 = 0xD99B00;
 const STATUS_OFFLINE_GRAY: u32 = 0x8A94A6;
@@ -75,6 +75,62 @@ fn parse_headless_frames(raw: &str) -> u32 {
     raw.parse::<u32>()
         .unwrap_or(10)
         .clamp(1, MAX_HEADLESS_FRAMES)
+}
+
+fn position_card_height(m: &ControlLookMetrics) -> f32 {
+    (m.plain_font + 28.0).ceil()
+}
+
+fn position_group_height(m: &ControlLookMetrics) -> f32 {
+    // 24px box padding + title + 10px gap + 2 card rows + 8px row gap + 10px frame border/slack
+    (24.0 + m.plain_font * 1.45 + 10.0 + 2.0 * position_card_height(m) + 8.0 + 10.0).ceil()
+}
+
+fn clock_group_height(m: &ControlLookMetrics) -> f32 {
+    (24.0 + m.plain_font * 1.45 + 10.0 + 2.0 * (m.plain_font + 14.0) + 18.0).ceil()
+}
+
+/// Computes the vertical height needed by either tab plus the feedback banner
+/// from live `ControlLookMetrics` so larger system fonts never clip controls.
+fn required_window_height(m: &ControlLookMetrics, has_feedback: bool) -> f32 {
+    let outer_pad = 2.0 * m.window_spacing;
+    let tab_bar_h = (m.plain_font + 18.0).ceil();
+    let tab_inner_pad = 2.0 * m.window_spacing + 8.0;
+    let feedback_h = if has_feedback {
+        (m.sub_font * 1.5 + 18.0 + 8.0).ceil()
+    } else {
+        0.0
+    };
+    let pos_group_h = position_group_height(m);
+    let behavior_group_h = (24.0
+        + m.plain_font * 1.45
+        + 3.0 * (m.plain_font + 14.0)
+        + m.sub_font * 1.6
+        + m.button_height
+        + 58.0)
+        .ceil();
+    let layout_tab_h = pos_group_h + 12.0 + behavior_group_h;
+
+    let clock_group_h = clock_group_height(m);
+    let startup_group_h = (24.0
+        + m.plain_font * 1.45
+        + (m.plain_font + 14.0)
+        + m.sub_font * 3.0
+        + m.button_height
+        + 54.0)
+        .ceil();
+    let startup_tab_h = clock_group_h + 12.0 + startup_group_h;
+
+    outer_pad + tab_bar_h + tab_inner_pad + layout_tab_h.max(startup_tab_h) + feedback_h
+}
+
+fn compute_window_size(m: &ControlLookMetrics) -> (f32, f32) {
+    let scale = (m.plain_font / 12.0).max(1.0);
+    let w = (MIN_PREFS_WINDOW_WIDTH * scale).clamp(MIN_PREFS_WINDOW_WIDTH, 820.0).ceil();
+    let h = (required_window_height(m, true) + 20.0)
+        .max(MIN_PREFS_WINDOW_HEIGHT)
+        .ceil();
+    (w, h)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -325,7 +381,7 @@ impl DeskbarPrefsView {
             .id(("prefs-pos-card", pos.to_haiku_location() as usize))
             .cursor_pointer()
             .flex_1()
-            .h(px(40.0))
+            .h(px(position_card_height(&m)))
             .px(px(10.0))
             .rounded(px(3.0))
             .bg(rgb(colors.bg))
@@ -512,7 +568,7 @@ impl DeskbarPrefsView {
                 ),
         );
 
-        let pos_box_h = (128.0 + m.plain_font * 1.4).ceil();
+        let pos_box_h = position_group_height(&m);
         div()
             .size_full()
             .flex()
@@ -717,7 +773,7 @@ impl DeskbarPrefsView {
                 .child(runtime_row),
         );
 
-        let clock_box_h = (106.0 + m.plain_font * 1.4).ceil();
+        let clock_box_h = clock_group_height(&m);
         div()
             .size_full()
             .flex()
@@ -876,12 +932,10 @@ fn main() -> std::process::ExitCode {
         None => HaikuTheme::from_system(),
     };
 
+    let (win_w, win_h) = compute_window_size(&theme.metrics());
+
     Application::with_platform(platform).run(move |cx| {
-        let bounds = Bounds::centered(
-            None,
-            size(px(PREFS_WINDOW_WIDTH), px(PREFS_WINDOW_HEIGHT)),
-            cx,
-        );
+        let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -912,37 +966,6 @@ fn main() -> std::process::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use renku_kit::ControlLookMetrics;
-
-    fn estimated_required_height(m: &ControlLookMetrics, has_feedback: bool) -> f32 {
-        let outer_pad = 2.0 * m.window_spacing;
-        let tab_bar_h = (m.plain_font + 18.0).ceil();
-        let tab_inner_pad = 2.0 * m.window_spacing + 2.0;
-        let feedback_h = if has_feedback {
-            (m.sub_font * 1.45 + 18.0 + 8.0).ceil()
-        } else {
-            0.0
-        };
-        let pos_group_h = 20.0 + m.plain_font * 1.25 + 2.0 * 40.0 + 16.0;
-        let behavior_group_h = 20.0
-            + m.plain_font * 1.25
-            + 3.0 * (m.plain_font + 8.0)
-            + m.sub_font * 1.3
-            + m.button_height
-            + 36.0;
-        let layout_tab_h = pos_group_h + 12.0 + behavior_group_h;
-
-        let clock_group_h = 20.0 + m.plain_font * 1.25 + 2.0 * (m.plain_font + 8.0) + 22.0;
-        let startup_group_h = 20.0
-            + m.plain_font * 1.25
-            + (m.plain_font + 8.0)
-            + m.sub_font * 2.6
-            + m.button_height
-            + 36.0;
-        let startup_tab_h = clock_group_h + 12.0 + startup_group_h;
-
-        outer_pad + tab_bar_h + tab_inner_pad + layout_tab_h.max(startup_tab_h) + feedback_h
-    }
 
     #[test]
     fn position_grid_covers_all_six_native_positions_once() {
@@ -1039,14 +1062,16 @@ mod tests {
 
     #[test]
     fn window_height_accommodates_both_tabs_with_feedback_banner() {
-        for font_size in [12.0_f32, 14.0] {
+        for font_size in [12.0_f32, 14.0, 15.0, 18.0] {
             let mut theme = HaikuTheme::light();
             theme.plain_font_size = font_size;
             let m = theme.metrics();
-            let needed = estimated_required_height(&m, true);
+            let (win_w, win_h) = compute_window_size(&m);
+            let needed = required_window_height(&m, true);
+            assert!(win_w >= MIN_PREFS_WINDOW_WIDTH);
             assert!(
-                needed <= PREFS_WINDOW_HEIGHT,
-                "prefs window height {PREFS_WINDOW_HEIGHT} < required {needed} at font={font_size}"
+                needed <= win_h,
+                "prefs window height {win_h} < required {needed} at font={font_size}"
             );
         }
     }

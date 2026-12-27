@@ -154,6 +154,8 @@ static const uint32 kMsgSetLocation = 'sloc';
 static const uint32 kMsgExpand = 'sexp';
 static const uint32 kMsgItemLocation = 'iloc';
 static const uint32 kMsgRealignReplicants = 'Algn';
+// Classic Deskbar preferences launcher message (src/apps/deskbar/PreferencesWindow.h)
+static const uint32 kMsgConfigShow = 'PrSh';
 
 // Internal messages dispatched asynchronously onto Window 0's RenkuReplicantTray
 static const uint32 kMsgLoadSavedReplicants = 'rldr';
@@ -258,10 +260,11 @@ public:
 
 // BDeskbar IPC protocol state & native Haiku BShelf replicant tray
 struct DeskbarIpcCommand {
-	int32_t kind;   // 1=SetLocation, 2=Expand, 3=AlwaysOnTop, 4=AutoRaise, 5=AutoHide, 6=ReloadSettings
+	int32_t kind;   // 1=SetLocation, 2=Expand, 3=AlwaysOnTop, 4=AutoRaise, 5=AutoHide, 6=ReloadSettings, 7=ShowPreferences
 	int32_t value;
 	uint8_t flag;
 };
+static constexpr int kIpcCommandSlots = 7;
 
 struct TrayConfigureState {
 	float x = 0.0f;
@@ -281,9 +284,9 @@ static bool gIpcExpanded = true;
 static bool gIpcAlwaysOnTop = true;
 static bool gIpcAutoRaise = false;
 static bool gIpcAutoHide = false;
-// Coalesced O(1) latest-value slots per command kind (1..=6) to prevent queue DoS
-static bool gIpcPendingMask[6] = {false, false, false, false, false, false};
-static DeskbarIpcCommand gIpcPendingSlots[6] = {};
+// Coalesced O(1) latest-value slots per command kind (1..=kIpcCommandSlots) to prevent queue DoS
+static bool gIpcPendingMask[kIpcCommandSlots] = {};
+static DeskbarIpcCommand gIpcPendingSlots[kIpcCommandSlots] = {};
 static BMessageFilter* gDeskbarFilter = nullptr;
 static BMessenger gTrayMessenger;
 
@@ -302,7 +305,7 @@ static std::atomic<uint64_t> gTmpSaveSeq{1};
 static void
 queue_ipc_command_locked(int32_t kind, int32_t value, uint8_t flag)
 {
-	if (kind < 1 || kind > 6)
+	if (kind < 1 || kind > kIpcCommandSlots)
 		return;
 	int idx = kind - 1;
 	gIpcPendingSlots[idx] = {kind, value, flag};
@@ -1641,6 +1644,17 @@ public:
 				send_reply_bounded(message, &reply);
 				return B_SKIP_MESSAGE;
 			}
+			case kMsgConfigShow: {
+				{
+					std::lock_guard<std::mutex> lock(gIpcMutex);
+					queue_ipc_command_locked(7, 0, 0);
+				}
+				gWatcherEvents.fetch_or(kEvIpc, std::memory_order_release);
+				BMessage reply(B_REPLY);
+				reply.AddInt32("error", B_OK);
+				send_reply_bounded(message, &reply);
+				return B_SKIP_MESSAGE;
+			}
 			case kMsgAddAddOn:
 			case kMsgAddView:
 			case kMsgHasItem:
@@ -2139,7 +2153,13 @@ renku_db_launch_path(const char* path)
 	if (entry.InitCheck() != B_OK || !entry.Exists() || entry.GetRef(&ref) != B_OK)
 		return -2;
 	status_t st = be_roster->Launch(&ref);
-	if (st != B_OK && st != B_ALREADY_RUNNING) {
+	if (st == B_ALREADY_RUNNING) {
+		team_id team = be_roster->TeamFor(&ref);
+		if (team > 0)
+			be_roster->ActivateApp(team);
+		return 0;
+	}
+	if (st != B_OK) {
 		std::fprintf(stderr, "[RenkuDeskbar] launch_path(%s) failed: %s (0x%x)\n",
 			path, strerror(st), static_cast<unsigned>(st));
 		return static_cast<int32_t>(st);
@@ -2153,7 +2173,13 @@ renku_db_launch_signature(const char* sig)
 	if (sig == nullptr || sig[0] == '\0' || be_roster == nullptr)
 		return -1;
 	status_t st = be_roster->Launch(sig);
-	if (st != B_OK && st != B_ALREADY_RUNNING) {
+	if (st == B_ALREADY_RUNNING) {
+		team_id team = be_roster->TeamFor(sig);
+		if (team > 0)
+			be_roster->ActivateApp(team);
+		return 0;
+	}
+	if (st != B_OK) {
 		std::fprintf(stderr, "[RenkuDeskbar] launch_signature(%s) failed: %s (0x%x)\n",
 			sig, strerror(st), static_cast<unsigned>(st));
 		return static_cast<int32_t>(st);
@@ -2384,7 +2410,7 @@ renku_db_ipc_poll_command(DbIpcCommandRaw* out)
 	if (out == nullptr)
 		return 0;
 	std::lock_guard<std::mutex> lock(gIpcMutex);
-	for (int i = 0; i < 6; ++i) {
+	for (int i = 0; i < kIpcCommandSlots; ++i) {
 		if (gIpcPendingMask[i]) {
 			gIpcPendingMask[i] = false;
 			out->kind = gIpcPendingSlots[i].kind;
