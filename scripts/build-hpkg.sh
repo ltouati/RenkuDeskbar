@@ -45,6 +45,10 @@ if [[ ! -f "$DB_BIN" ]]; then
   echo "  cargo build -Z build-std=std,panic_unwind --release --target x86_64-unknown-haiku" >&2
   exit 1
 fi
+if command -v readelf >/dev/null 2>&1 && readelf -rW "$DB_BIN" | grep -q "R_X86_64_TPOFF"; then
+  echo "Error: $DB_BIN contains R_X86_64_TPOFF relocations unsupported by Haiku runtime_loader" >&2
+  exit 1
+fi
 
 STAGE_DIR="$(mktemp -d)"
 trap 'rm -rf "$STAGE_DIR"' EXIT
