@@ -12,6 +12,7 @@ pub mod bridge;
 pub mod i18n;
 pub mod icons;
 pub mod instance;
+pub mod live_preview;
 pub mod menu;
 pub mod pinned;
 pub mod position;

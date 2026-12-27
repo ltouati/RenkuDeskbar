@@ -524,6 +524,11 @@ pub struct PreviewCaptureSession {
     scratch: Vec<u8>,
 }
 
+// SAFETY: `PreviewCaptureSession` exclusively owns its private C++ `BBitmap*`
+// handle and scratch buffer (`&mut self` required for capture/close) and is
+// never shared concurrently across threads (`Send`, intentionally `!Sync`).
+unsafe impl Send for PreviewCaptureSession {}
+
 impl PreviewCaptureSession {
     pub fn new(max_w: u32, max_h: u32) -> Self {
         let mw = max_w.clamp(32, 640);
@@ -550,7 +555,9 @@ impl PreviewCaptureSession {
         }
     }
 
-    pub fn capture(&mut self, token: i32) -> Option<CapturedWindowPreview> {
+    /// Captures `token` into the reusable scratch buffer and borrows the live
+    /// BGRA pixel slice without allocating, enabling zero-copy change hashing.
+    pub fn capture_borrowed(&mut self, token: i32) -> Option<(u32, u32, &[u8])> {
         #[cfg(target_os = "haiku")]
         {
             if self.raw.is_null() {
@@ -559,38 +566,55 @@ impl PreviewCaptureSession {
                     sys::renku_db_preview_session_create(self.max_w as i32, self.max_h as i32)
                 };
             }
-            if self.raw.is_null() {
-                return capture_window_preview(token, self.max_w, self.max_h);
-            }
             let cap_i32 = i32::try_from(self.scratch.len()).ok()?;
             let (mut out_w, mut out_h) = (0i32, 0i32);
-            // SAFETY: `self.raw` is a live session handle, `self.scratch` has
-            // `cap_i32` writable bytes, and `out_w`/`out_h` are stack locals.
-            let rc = unsafe {
-                sys::renku_db_preview_session_capture(
-                    self.raw,
-                    token,
-                    self.scratch.as_mut_ptr(),
-                    cap_i32,
-                    &mut out_w,
-                    &mut out_h,
-                )
+            let rc = if self.raw.is_null() {
+                // SAFETY: `self.scratch` has `cap_i32` writable bytes and `out_w`/`out_h` are stack locals.
+                unsafe {
+                    sys::renku_db_capture_window_preview(
+                        token,
+                        self.max_w as i32,
+                        self.max_h as i32,
+                        self.scratch.as_mut_ptr(),
+                        cap_i32,
+                        &mut out_w,
+                        &mut out_h,
+                    )
+                }
+            } else {
+                // SAFETY: `self.raw` is a live session handle, `self.scratch` has
+                // `cap_i32` writable bytes, and `out_w`/`out_h` are stack locals.
+                unsafe {
+                    sys::renku_db_preview_session_capture(
+                        self.raw,
+                        token,
+                        self.scratch.as_mut_ptr(),
+                        cap_i32,
+                        &mut out_w,
+                        &mut out_h,
+                    )
+                }
             };
             if rc != 0 {
                 return None;
             }
             let used = validated_preview_byte_len(out_w, out_h, self.scratch.len())?;
-            Some(CapturedWindowPreview {
-                width: out_w as u32,
-                height: out_h as u32,
-                bgra: self.scratch[..used].to_vec(),
-            })
+            Some((out_w as u32, out_h as u32, &self.scratch[..used]))
         }
         #[cfg(not(target_os = "haiku"))]
         {
             let _ = (token, self.max_w, self.max_h, self.scratch.len());
             None
         }
+    }
+
+    pub fn capture(&mut self, token: i32) -> Option<CapturedWindowPreview> {
+        let (width, height, slice) = self.capture_borrowed(token)?;
+        Some(CapturedWindowPreview {
+            width,
+            height,
+            bgra: slice.to_vec(),
+        })
     }
 }
 

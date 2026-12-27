@@ -26,6 +26,8 @@ pub const PREVIEW_CARD_GAP: f32 = 10.0;
 pub const PREVIEW_PADDING: f32 = 12.0;
 pub const PREVIEW_FOOTER_H: f32 = 36.0;
 pub const MAX_PREVIEW_CARDS: usize = 4;
+pub const PREVIEW_CAPTURE_W: u32 = 260;
+pub const PREVIEW_CAPTURE_H: u32 = 164;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PreviewAnchor {

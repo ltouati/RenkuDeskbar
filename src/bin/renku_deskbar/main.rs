@@ -37,12 +37,15 @@ use renku_deskbar::i18n::Catalog;
 use renku_deskbar::instance::{
     AcquireError, acquire_instance, pid_file_path, validate_lock_path,
 };
+use renku_deskbar::live_preview::LivePreviewWorker;
 use renku_deskbar::menu::{MenuFolderNav, MenuSection};
 use renku_deskbar::pinned::{PinnedStore, merge_pinned_and_running};
 use renku_deskbar::position::{
     DeskbarPosition, DeskbarSettings, ScreenRect, compute_bar_rect_with_tray_height,
 };
-use renku_deskbar::preview::{HoverPreviewController, PreviewAnchor};
+use renku_deskbar::preview::{
+    HoverPreviewController, PREVIEW_CAPTURE_H, PREVIEW_CAPTURE_W, PreviewAnchor,
+};
 use renku_deskbar::replicants::{HORIZONTAL_TRAY_HEIGHT, ReplicantTrayMetrics};
 use std::process::ExitCode;
 use std::time::Instant;
@@ -197,7 +200,13 @@ fn main() -> ExitCode {
             force_dark,
             catalog,
             icon_cache: BoundedIconCache::new(MAX_APP_ICON_CACHE),
-            preview_session: bridge::PreviewCaptureSession::new(260, 164),
+            preview_session: bridge::PreviewCaptureSession::new(
+                PREVIEW_CAPTURE_W,
+                PREVIEW_CAPTURE_H,
+            ),
+            live_preview: LivePreviewWorker::spawn(PREVIEW_CAPTURE_W, PREVIEW_CAPTURE_H),
+            preview_generation: 0,
+            last_preview_refresh: Instant::now(),
             stale_bar_images: Vec::new(),
             stale_preview_images: Vec::new(),
             menu_apps: Vec::new(),
@@ -213,11 +222,16 @@ fn main() -> ExitCode {
             last_apps_refresh: Instant::now(),
         });
 
-        // Unregister IPC filter, destroy persistent preview BBitmap, and join
-        // watcher looper while BApplication is still alive.
+        // Synchronously join live-preview capture thread, destroy persistent
+        // preview BBitmaps, release app_server preview cache, unregister IPC
+        // filter, and join watcher looper while BApplication is still alive.
         let model_for_quit = model.clone();
         cx.on_app_quit(move |cx| {
-            model_for_quit.update(cx, |m, _| m.preview_session.close());
+            model_for_quit.update(cx, |m, _| {
+                m.live_preview.shutdown();
+                m.preview_session.close();
+            });
+            bridge::keep_window_previews(false);
             bridge::uninstall_deskbar_ipc();
             bridge::stop_watcher();
             async {}

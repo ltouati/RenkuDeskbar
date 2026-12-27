@@ -265,6 +265,7 @@ impl BoundedIconCache {
 pub struct PreviewWindowCard {
     pub info: TeamWindowInfo,
     pub thumbnail: Option<Arc<RenderImage>>,
+    pub content_hash: u64,
 }
 
 #[derive(Clone)]

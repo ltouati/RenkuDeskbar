@@ -13,6 +13,9 @@ use gpui::{AnyWindowHandle, AppContext, Context, RenderImage};
 use gpui_renku::RenkuPlatform;
 use renku_deskbar::bridge::{self, DeskbarIpcCommand, ScreenInfo, TrayStatus};
 use renku_deskbar::i18n::Catalog;
+use renku_deskbar::live_preview::{
+    LivePreviewWorker, live_preview_interval_ms, sampled_bgra_hash,
+};
 use renku_deskbar::menu::{
     MenuAppEntry, MenuFolderNav, MenuSection, MenuSlideDirection, load_system_applications,
     load_system_preferences,
@@ -63,6 +66,9 @@ pub struct DeskbarModel {
     pub catalog: Catalog,
     pub icon_cache: BoundedIconCache,
     pub preview_session: bridge::PreviewCaptureSession,
+    pub live_preview: LivePreviewWorker,
+    pub preview_generation: u64,
+    pub last_preview_refresh: Instant,
     pub stale_bar_images: Vec<Arc<RenderImage>>,
     pub stale_preview_images: Vec<Arc<RenderImage>>,
     pub menu_apps: Vec<MenuAppEntry>,
@@ -517,17 +523,24 @@ impl DeskbarModel {
         if self.popover_handle.is_none() {
             return;
         }
+        self.preview_generation = self.preview_generation.wrapping_add(1);
+        let _ = self.live_preview.drain_updates();
         bridge::keep_window_previews(true);
         let wins = bridge::list_team_windows(&anchor.team_ids);
         let mut cards = Vec::with_capacity(wins.len().min(MAX_PREVIEW_CARDS));
         for w in wins.into_iter().take(MAX_PREVIEW_CARDS) {
-            let thumb = self
-                .preview_session
-                .capture(w.token)
-                .and_then(|c| bgra_to_render_image(c.width, c.height, c.bgra));
+            let (thumb, content_hash) = match self.preview_session.capture_borrowed(w.token) {
+                Some((width, height, slice)) => {
+                    let hash = sampled_bgra_hash(width, height, slice);
+                    let img = bgra_to_render_image(width, height, slice.to_vec());
+                    (img, hash)
+                }
+                None => (None, 0),
+            };
             cards.push(PreviewWindowCard {
                 info: w,
                 thumbnail: thumb,
+                content_hash,
             });
         }
         let (pw, ph) = compute_preview_popover_size(cards.len(), self.screen.bounds.w);
@@ -544,7 +557,53 @@ impl DeskbarModel {
             anchor,
             windows: cards,
         });
+        self.last_preview_refresh = Instant::now();
         self.show_popover_at(pop_rect, cx);
+    }
+
+    /// Drains changed frames from [`LivePreviewWorker`] into the open preview
+    /// popover (evicting replaced GPU atlas textures cleanly) and submits the
+    /// next non-blocking capture batch on an adaptive cadence.
+    fn tick_live_previews(&mut self, now: Instant) -> bool {
+        let updates = self.live_preview.drain_updates();
+        let PopoverMode::WindowPreview(content) = &mut self.popover else {
+            return false;
+        };
+        if content.windows.is_empty() {
+            return false;
+        }
+
+        let expected_gen = self.preview_generation;
+        let mut dirty = false;
+        for upd in updates {
+            if upd.generation != expected_gen {
+                continue;
+            }
+            if let Some(card) = content.windows.iter_mut().find(|c| c.info.token == upd.token)
+                && upd.hash != card.content_hash
+                && let Some(new_img) =
+                    bgra_to_render_image(upd.preview.width, upd.preview.height, upd.preview.bgra)
+            {
+                if let Some(old_img) = card.thumbnail.replace(new_img) {
+                    self.stale_preview_images.push(old_img);
+                }
+                card.content_hash = upd.hash;
+                dirty = true;
+            }
+        }
+
+        let interval = Duration::from_millis(live_preview_interval_ms(content.windows.len()));
+        if now.duration_since(self.last_preview_refresh) >= interval {
+            let batch: Vec<(i32, u64)> = content
+                .windows
+                .iter()
+                .map(|c| (c.info.token, c.content_hash))
+                .collect();
+            if self.live_preview.try_submit(expected_gen, batch) {
+                self.last_preview_refresh = now;
+            }
+        }
+        dirty
     }
 
     /// Closes a window from the preview popover and optimistically removes its
@@ -647,6 +706,8 @@ impl DeskbarModel {
         if matches!(self.popover, PopoverMode::Hidden) {
             return;
         }
+        self.preview_generation = self.preview_generation.wrapping_add(1);
+        let _ = self.live_preview.drain_updates();
         self.stash_preview_thumbnails();
         let stale = std::mem::take(&mut self.stale_preview_images);
         self.reset_menu_navigation();
@@ -870,7 +931,10 @@ impl DeskbarModel {
             HoverTransition::NoChange => {}
         }
 
-        // 5. Event-driven OS watcher updates + screen changes + native replicants + zero-IPC clock
+        // 5. Continuous live preview refresh (ONLY active while a preview popover is visible)
+        let preview_dirty = self.tick_live_previews(now);
+
+        // 6. Event-driven OS watcher updates + screen changes + native replicants + zero-IPC clock
         bridge::check_slide_hide_watchdog();
         let ev = bridge::take_watcher_events();
         let mut bar_dirty = false;
@@ -905,9 +969,17 @@ impl DeskbarModel {
         }
         if bar_dirty {
             cx.notify();
+        } else if preview_dirty && let Some(pop_handle) = self.popover_handle {
+            // Repaint ONLY the floating preview popover window so 20 FPS live
+            // thumbnails never cause redundant full-width Deskbar bar redraws.
+            cx.defer(move |cx| {
+                let _ = cx.update_window(pop_handle, |_, window, _| window.refresh());
+            });
         }
 
-        if self.is_popover_open() || self.hover_ctrl.is_busy() {
+        if matches!(self.popover, PopoverMode::WindowPreview(_)) {
+            33u64
+        } else if self.is_popover_open() || self.hover_ctrl.is_busy() {
             40u64
         } else {
             250u64

@@ -64,6 +64,7 @@ jobs:
             src/icons.rs \
             src/i18n.rs \
             src/instance.rs \
+            src/live_preview.rs \
             src/replicants.rs; do
             grep -q '^#!\[forbid(unsafe_code)\]' "$f" || { echo "Missing forbid(unsafe_code): $f"; exit 1; }
           done
