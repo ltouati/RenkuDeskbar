@@ -2533,14 +2533,16 @@ renku_db_check_slide_hide_watchdog(void)
 int32_t
 renku_db_system_power(int32_t reboot)
 {
-	// Native registrar shutdown/reboot request (no fork())
+	// Native registrar shutdown/reboot request matching BRoster::_ShutDown()
+	// (B_REG_SHUT_DOWN = 'rgsh', no fork()).
 	BMessenger registrar("application/x-vnd.Be-ROST");
 	if (!registrar.IsValid())
 		return -1;
-	BMessage msg(reboot != 0 ? 'rbot' : 'shdn');
+	static const uint32 kRegShutDown = 'rgsh';
+	BMessage msg(kRegShutDown);
 	msg.AddBool("reboot", reboot != 0);
 	msg.AddBool("confirm", false);
-	msg.AddBool("sync", false);
+	msg.AddBool("synchronous", false);
 	return registrar.SendMessage(&msg, static_cast<BHandler*>(nullptr),
 		kIpcTimeout) == B_OK ? 0 : -2;
 }
