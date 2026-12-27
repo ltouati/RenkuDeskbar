@@ -34,7 +34,9 @@ use gpui::{
 use gpui_renku::RenkuPlatform;
 use renku_deskbar::bridge::{self, TrayStatus};
 use renku_deskbar::i18n::Catalog;
-use renku_deskbar::instance::{AcquireError, acquire_instance, pid_file_path};
+use renku_deskbar::instance::{
+    AcquireError, acquire_instance, pid_file_path, validate_lock_path,
+};
 use renku_deskbar::menu::{MenuFolderNav, MenuSection};
 use renku_deskbar::pinned::{PinnedStore, merge_pinned_and_running};
 use renku_deskbar::position::{
@@ -61,10 +63,20 @@ fn main() -> ExitCode {
         preview_flag,
         bridge::is_legacy_deskbar_running(),
     );
-    if mode == LaunchMode::ReplaceExisting && !bridge::stop_existing_deskbar() {
-        eprintln!(
-            "[RenkuDeskbar] warning: existing application/x-vnd.Be-TSKB did not stop in time; falling back to --preview"
-        );
+    // Validate the target lock path (0700 dir, O_NOFOLLOW regular file) BEFORE
+    // stopping a live Deskbar so a symlink/permission failure never leaves the
+    // desktop without a Deskbar (DB-M2).
+    if mode == LaunchMode::ReplaceExisting {
+        let target_lock = pid_file_path(false);
+        if let Err(err) = validate_lock_path(&target_lock) {
+            eprintln!("[RenkuDeskbar] refusing to replace existing Deskbar: {err}");
+            return ExitCode::FAILURE;
+        }
+        if !bridge::stop_existing_deskbar() {
+            eprintln!(
+                "[RenkuDeskbar] warning: existing application/x-vnd.Be-TSKB did not stop in time; falling back to --preview"
+            );
+        }
     }
     let preview_mode = mode == LaunchMode::Preview
         || (mode == LaunchMode::ReplaceExisting && bridge::is_legacy_deskbar_running());
@@ -132,14 +144,6 @@ fn main() -> ExitCode {
 
     let app = Application::with_platform(platform);
     app.run(move |cx: &mut App| {
-        // Unregister IPC filter and join watcher looper while BApplication is still alive.
-        cx.on_app_quit(|_cx| {
-            bridge::uninstall_deskbar_ipc();
-            bridge::stop_watcher();
-            async {}
-        })
-        .detach();
-
         let settings_path = DeskbarSettings::default_path();
         let mut settings = DeskbarSettings::load(&settings_path);
         if let Some(p) = pos_override {
@@ -193,6 +197,7 @@ fn main() -> ExitCode {
             force_dark,
             catalog,
             icon_cache: BoundedIconCache::new(MAX_APP_ICON_CACHE),
+            preview_session: bridge::PreviewCaptureSession::new(260, 164),
             stale_bar_images: Vec::new(),
             stale_preview_images: Vec::new(),
             menu_apps: Vec::new(),
@@ -208,6 +213,16 @@ fn main() -> ExitCode {
             last_apps_refresh: Instant::now(),
         });
 
+        // Unregister IPC filter, destroy persistent preview BBitmap, and join
+        // watcher looper while BApplication is still alive.
+        let model_for_quit = model.clone();
+        cx.on_app_quit(move |cx| {
+            model_for_quit.update(cx, |m, _| m.preview_session.close());
+            bridge::uninstall_deskbar_ipc();
+            bridge::stop_watcher();
+            async {}
+        })
+        .detach();
         let bar_opts = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                 point(px(bar_rect.x), px(bar_rect.y)),
@@ -506,20 +521,26 @@ mod tests {
     }
 
     #[test]
-    fn bounded_icon_cache_enforces_cap_returns_evicted_image_and_ignores_empty_keys() {
+    fn bounded_icon_cache_enforces_cap_memoizes_misses_and_returns_evicted_image() {
         let mut cache = BoundedIconCache::new(2);
         let mk = || bgra_to_render_image(1, 1, vec![255, 255, 255, 255]).unwrap();
-        assert!(cache.insert(String::new(), mk()).is_none());
+        assert!(cache.insert(String::new(), Some(mk())).is_none());
         assert_eq!(cache.len(), 0);
-        assert!(cache.insert("app-a".into(), mk()).is_none());
-        assert!(cache.insert("app-b".into(), mk()).is_none());
+        // Negative lookup (`None`) is memoized so missing icons never storm FFI (DB-H1)
+        assert!(cache.insert("no-icon".into(), None).is_none());
+        assert_eq!(cache.get("no-icon"), Some(None));
+        assert!(cache.insert("app-a".into(), Some(mk())).is_none());
         assert_eq!(cache.len(), 2);
-        // Inserting a third evicts "app-a" and returns the evicted RenderImage for GPU drop
-        assert!(cache.insert("app-c".into(), mk()).is_some());
+        // Evicting a negative-cache entry returns None (no GPU image to drop)
+        assert!(cache.insert("app-b".into(), Some(mk())).is_none());
+        assert!(cache.get("no-icon").is_none());
+        assert_eq!(cache.len(), 2);
+        // Evicting a positive-cache entry ("app-a") returns its RenderImage for GPU drop
+        assert!(cache.insert("app-c".into(), Some(mk())).is_some());
         assert_eq!(cache.len(), 2);
         assert!(cache.get("app-a").is_none());
-        assert!(cache.get("app-b").is_some());
-        assert!(cache.get("app-c").is_some());
+        assert!(matches!(cache.get("app-b"), Some(Some(_))));
+        assert!(matches!(cache.get("app-c"), Some(Some(_))));
     }
 
     #[test]

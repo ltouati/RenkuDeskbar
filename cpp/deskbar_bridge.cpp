@@ -291,10 +291,10 @@ static float gTrayContentW = 0.0f;
 static float gTrayContentH = 0.0f;
 static TrayConfigureState gPendingTrayConfig;
 
-// Monotonic slide-hide generation prevents watchdog ABA races across rapid slides
-static std::atomic<uint64_t> gSlideHideGen{0};
-static std::atomic<uint64_t> gSlideHideWatchdogGen{0};
-static std::atomic<bigtime_t> gSlideHideDeadlineUs{0};
+// Single-mutex slide-hide generation & deadline prevents split-atomic ABA races (DB-M3)
+static std::mutex gSlideHideMutex;
+static uint64_t gSlideHideGen = 0;
+static bigtime_t gSlideHideDeadlineUs = 0;
 static std::atomic<uint64_t> gTmpSaveSeq{1};
 
 static void
@@ -680,11 +680,11 @@ public:
 				bool hasExpectedGen = (message->FindUInt64("watchdog_gen", &expectedGen) == B_OK);
 				if (Window() != nullptr) {
 					if (hidden) {
-						uint64_t gen = gSlideHideGen.fetch_add(1, std::memory_order_acq_rel) + 1;
-						gSlideHideWatchdogGen.store(gen, std::memory_order_release);
-						gSlideHideDeadlineUs.store(
-							system_time() + kSlideHideWatchdogUs,
-							std::memory_order_release);
+						{
+							std::lock_guard<std::mutex> lock(gSlideHideMutex);
+							++gSlideHideGen;
+							gSlideHideDeadlineUs = system_time() + kSlideHideWatchdogUs;
+						}
 						gWatcherEvents.fetch_or(kEvTrayClick, std::memory_order_release);
 						if (!Window()->IsHidden()) {
 							fHiddenBySlide = true;
@@ -692,15 +692,19 @@ public:
 							Window()->Sync();
 						}
 					} else {
-						uint64_t curGen = gSlideHideGen.load(std::memory_order_acquire);
-						if (!hasExpectedGen || expectedGen == curGen) {
-							gSlideHideDeadlineUs.store(0, std::memory_order_release);
-							if (fHiddenBySlide) {
-								fHiddenBySlide = false;
-								if (Window()->IsHidden()) {
-									Window()->Show();
-									Window()->Sync();
-								}
+						bool shouldRestore = false;
+						{
+							std::lock_guard<std::mutex> lock(gSlideHideMutex);
+							if (!hasExpectedGen || expectedGen == gSlideHideGen) {
+								gSlideHideDeadlineUs = 0;
+								shouldRestore = true;
+							}
+						}
+						if (shouldRestore && fHiddenBySlide) {
+							fHiddenBySlide = false;
+							if (Window()->IsHidden()) {
+								Window()->Show();
+								Window()->Sync();
 							}
 						}
 					}
@@ -1059,7 +1063,7 @@ private:
 				static_cast<int>(getpid()),
 				static_cast<unsigned long long>(seq));
 			fd = open(tmpPath.String(),
-				O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+				O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
 			if (fd >= 0)
 				break;
 			if (errno != EEXIST)
@@ -1083,6 +1087,10 @@ private:
 		if (ok && fsync(fd) != 0)
 			ok = false;
 		if (close(fd) != 0)
+			ok = false;
+
+		struct stat targetSt = {};
+		if (ok && lstat(path.Path(), &targetSt) == 0 && S_ISLNK(targetSt.st_mode))
 			ok = false;
 
 		if (!ok || rename(tmpPath.String(), path.Path()) != 0)
@@ -1924,20 +1932,17 @@ renku_db_list_team_windows(const int32_t* team_ids, int32_t team_count,
 	return written;
 }
 
-int32_t
-renku_db_capture_window_preview(int32_t token, int32_t max_w, int32_t max_h,
-	uint8_t* out_bgra, int32_t out_cap, int32_t* out_w, int32_t* out_h)
-{
-	if (out_bgra == nullptr || out_w == nullptr || out_h == nullptr
-		|| max_w < 16 || max_h < 16 || max_w > kMaxPreviewDim || max_h > kMaxPreviewDim
-		|| out_cap <= 0) {
-		return -1;
-	}
-	*out_w = 0;
-	*out_h = 0;
+struct RenkuDbPreviewSession {
+	BBitmap* bmp = nullptr;
+	int32_t maxW = 0;
+	int32_t maxH = 0;
+};
 
-	BBitmap bmp(BRect(0, 0, static_cast<float>(max_w - 1), static_cast<float>(max_h - 1)),
-		B_RGBA32);
+static int32_t
+capture_preview_into_bitmap(BBitmap& bmp, int32_t max_w, int32_t max_h,
+	int32_t token, uint8_t* out_bgra, int32_t out_cap,
+	int32_t* out_w, int32_t* out_h)
+{
 	if (bmp.InitCheck() != B_OK || bmp.Bits() == nullptr
 		|| bmp.BytesPerRow() <= 0 || bmp.BitsLength() <= 0) {
 		return -2;
@@ -1953,12 +1958,17 @@ renku_db_capture_window_preview(int32_t token, int32_t max_w, int32_t max_h,
 		return -3;
 	}
 
-	int32 x0 = std::clamp<int32>(static_cast<int32>(std::floor(used.left)), 0, max_w - 1);
-	int32 y0 = std::clamp<int32>(static_cast<int32>(std::floor(used.top)), 0, max_h - 1);
-	int32 rawW = static_cast<int32>(std::floor(used.right)) - x0 + 1;
-	int32 rawH = static_cast<int32>(std::floor(used.bottom)) - y0 + 1;
-	int32 w = std::clamp<int32>(rawW, 0, max_w - x0);
-	int32 h = std::clamp<int32>(rawH, 0, max_h - y0);
+	// Clamp in float BEFORE casting to int32 to prevent float-to-int UB (DB-M4).
+	const float maxXf = static_cast<float>(max_w - 1);
+	const float maxYf = static_cast<float>(max_h - 1);
+	int32 x0 = static_cast<int32>(std::clamp(std::floor(used.left), 0.0f, maxXf));
+	int32 y0 = static_cast<int32>(std::clamp(std::floor(used.top), 0.0f, maxYf));
+	int32 x1 = static_cast<int32>(std::clamp(std::floor(used.right), 0.0f, maxXf));
+	int32 y1 = static_cast<int32>(std::clamp(std::floor(used.bottom), 0.0f, maxYf));
+	if (x1 < x0 || y1 < y0)
+		return -4;
+	int32 w = std::clamp<int32>(x1 - x0 + 1, 0, max_w - x0);
+	int32 h = std::clamp<int32>(y1 - y0 + 1, 0, max_h - y0);
 	if (w <= 0 || h <= 0)
 		return -4;
 
@@ -1985,6 +1995,72 @@ renku_db_capture_window_preview(int32_t token, int32_t max_w, int32_t max_h,
 	*out_w = w;
 	*out_h = h;
 	return 0;
+}
+
+int32_t
+renku_db_capture_window_preview(int32_t token, int32_t max_w, int32_t max_h,
+	uint8_t* out_bgra, int32_t out_cap, int32_t* out_w, int32_t* out_h)
+{
+	if (out_bgra == nullptr || out_w == nullptr || out_h == nullptr
+		|| max_w < 16 || max_h < 16 || max_w > kMaxPreviewDim || max_h > kMaxPreviewDim
+		|| out_cap <= 0) {
+		return -1;
+	}
+	*out_w = 0;
+	*out_h = 0;
+
+	BBitmap bmp(BRect(0, 0, static_cast<float>(max_w - 1), static_cast<float>(max_h - 1)),
+		B_RGBA32);
+	return capture_preview_into_bitmap(bmp, max_w, max_h, token, out_bgra, out_cap, out_w, out_h);
+}
+
+void*
+renku_db_preview_session_create(int32_t max_w, int32_t max_h)
+{
+	if (max_w < 16 || max_h < 16 || max_w > kMaxPreviewDim || max_h > kMaxPreviewDim)
+		return nullptr;
+	BBitmap* bmp = new (std::nothrow) BBitmap(
+		BRect(0, 0, static_cast<float>(max_w - 1), static_cast<float>(max_h - 1)),
+		B_RGBA32);
+	if (bmp == nullptr || bmp->InitCheck() != B_OK || bmp->Bits() == nullptr) {
+		delete bmp;
+		return nullptr;
+	}
+	auto* session = new (std::nothrow) RenkuDbPreviewSession();
+	if (session == nullptr) {
+		delete bmp;
+		return nullptr;
+	}
+	session->bmp = bmp;
+	session->maxW = max_w;
+	session->maxH = max_h;
+	return session;
+}
+
+void
+renku_db_preview_session_destroy(void* handle)
+{
+	auto* session = static_cast<RenkuDbPreviewSession*>(handle);
+	if (session == nullptr)
+		return;
+	delete session->bmp;
+	session->bmp = nullptr;
+	delete session;
+}
+
+int32_t
+renku_db_preview_session_capture(void* handle, int32_t token,
+	uint8_t* out_bgra, int32_t out_cap, int32_t* out_w, int32_t* out_h)
+{
+	auto* session = static_cast<RenkuDbPreviewSession*>(handle);
+	if (session == nullptr || session->bmp == nullptr
+		|| out_bgra == nullptr || out_w == nullptr || out_h == nullptr || out_cap <= 0) {
+		return -1;
+	}
+	*out_w = 0;
+	*out_h = 0;
+	return capture_preview_into_bitmap(
+		*session->bmp, session->maxW, session->maxH, token, out_bgra, out_cap, out_w, out_h);
 }
 
 int32_t
@@ -2433,13 +2509,13 @@ renku_db_replicant_tray_metrics(uint32_t* out_count, float* out_w, float* out_h)
 void
 renku_db_check_slide_hide_watchdog(void)
 {
-	bigtime_t deadline = gSlideHideDeadlineUs.load(std::memory_order_acquire);
-	if (deadline <= 0 || system_time() < deadline)
-		return;
-	uint64_t expectedGen = gSlideHideWatchdogGen.load(std::memory_order_acquire);
-	if (!gSlideHideDeadlineUs.compare_exchange_strong(deadline, 0,
-			std::memory_order_acq_rel)) {
-		return;
+	uint64_t expectedGen = 0;
+	{
+		std::lock_guard<std::mutex> lock(gSlideHideMutex);
+		if (gSlideHideDeadlineUs <= 0 || system_time() < gSlideHideDeadlineUs)
+			return;
+		expectedGen = gSlideHideGen;
+		gSlideHideDeadlineUs = 0;
 	}
 	BMessenger target;
 	{

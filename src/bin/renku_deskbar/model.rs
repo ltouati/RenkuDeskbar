@@ -62,6 +62,7 @@ pub struct DeskbarModel {
     pub force_dark: Option<bool>,
     pub catalog: Catalog,
     pub icon_cache: BoundedIconCache,
+    pub preview_session: bridge::PreviewCaptureSession,
     pub stale_bar_images: Vec<Arc<RenderImage>>,
     pub stale_preview_images: Vec<Arc<RenderImage>>,
     pub menu_apps: Vec<MenuAppEntry>,
@@ -93,15 +94,15 @@ impl DeskbarModel {
             return None;
         }
         if let Some(cached) = self.icon_cache.get(&key) {
-            return Some(cached);
+            return cached;
         }
         let img = bridge::load_app_icon_bgra(path, signature, 32)
-            .and_then(|bytes| bgra_to_render_image(32, 32, bytes))?;
+            .and_then(|bytes| bgra_to_render_image(32, 32, bytes));
         if let Some(evicted) = self.icon_cache.insert(key, img.clone()) {
             self.stale_bar_images.push(evicted.clone());
             self.stale_preview_images.push(evicted);
         }
-        Some(img)
+        img
     }
 
     pub fn recompute_bar_frame(&mut self) -> bool {
@@ -475,7 +476,9 @@ impl DeskbarModel {
         let wins = bridge::list_team_windows(&anchor.team_ids);
         let mut cards = Vec::with_capacity(wins.len().min(MAX_PREVIEW_CARDS));
         for w in wins.into_iter().take(MAX_PREVIEW_CARDS) {
-            let thumb = bridge::capture_window_preview(w.token, 260, 164)
+            let thumb = self
+                .preview_session
+                .capture(w.token)
                 .and_then(|c| bgra_to_render_image(c.width, c.height, c.bgra));
             cards.push(PreviewWindowCard {
                 info: w,
@@ -704,8 +707,21 @@ impl DeskbarModel {
         let dt = now.duration_since(self.last_tick);
         self.last_tick = now;
 
-        // 1. Drain Tracker drag-and-drop pinning paths
+        // 1. Drain Tracker drag-and-drop pinning paths and flush stale popover
+        // thumbnails/icons even while the popover remains hidden (DB-M6).
         self.handle_dropped_paths(cx);
+        if self.stale_preview_images.len() >= 16
+            && let Some(pop_handle) = self.popover_handle
+        {
+            let stale = std::mem::take(&mut self.stale_preview_images);
+            cx.defer(move |cx| {
+                let _ = cx.update_window(pop_handle, |_, window, _| {
+                    for img in stale {
+                        let _ = window.drop_image(img);
+                    }
+                });
+            });
+        }
 
         // 2. Drain coalesced BDeskbar IPC commands
         while let Some(cmd) = bridge::poll_deskbar_ipc_command() {

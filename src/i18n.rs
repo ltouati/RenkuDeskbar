@@ -58,8 +58,15 @@ impl Catalog {
         // Overlay disk `.catkeys` onto embedded fallback so partial user
         // catalogs never drop built-in localized labels.
         for p in &disk_paths {
-            if let Ok(raw) = read_bounded_file_nofollow(p, MAX_CATKEYS_BYTES) {
-                entries.extend(parse_catkeys(&raw));
+            match read_bounded_file_nofollow(p, MAX_CATKEYS_BYTES) {
+                Ok(raw) => entries.extend(parse_catkeys(&raw)),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    eprintln!(
+                        "[RenkuDeskbar] warning: skipping unreadable catalog {}: {err}",
+                        p.display()
+                    );
+                }
             }
         }
         Self { lang, entries }

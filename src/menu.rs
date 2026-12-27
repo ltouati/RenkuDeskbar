@@ -160,6 +160,22 @@ impl MenuFolderNav {
     }
 }
 
+fn sanitize_menu_name(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{061C}'
+                        | '\u{200E}'
+                        | '\u{200F}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                )
+        })
+        .collect()
+}
+
 fn is_executable_file(path: &std::path::Path) -> bool {
     let Ok(meta) = fs::metadata(path) else {
         return false;
@@ -206,10 +222,14 @@ fn scan_level(
             }
             *inspect_budget -= 1;
             let path = entry.path();
-            let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_string) else {
+            let Some(raw_name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            if name.starts_with('.') {
+            if raw_name.starts_with('.') {
+                continue;
+            }
+            let name = sanitize_menu_name(raw_name);
+            if name.is_empty() {
                 continue;
             }
             // Skip broken symlinks cleanly rather than surfacing dead entries
@@ -219,13 +239,13 @@ fn scan_level(
             let key = name.to_ascii_lowercase();
             if target.is_dir() {
                 if depth < MAX_MENU_DEPTH {
+                    let is_new = !folders.contains_key(&key);
+                    if is_new && *budget == 0 {
+                        break;
+                    }
                     // Later overlay folder replaces any earlier app with the same name
                     apps.remove(&key);
-                    let is_new = !folders.contains_key(&key);
                     if is_new {
-                        if *budget == 0 {
-                            break;
-                        }
                         *budget -= 1;
                     }
                     let slot = folders
@@ -238,13 +258,13 @@ fn scan_level(
                     }
                 }
             } else if target.is_file() {
+                let is_new = !apps.contains_key(&key);
+                if is_new && *budget == 0 {
+                    break;
+                }
                 // Later overlay app replaces any earlier folder with the same name
                 folders.remove(&key);
-                let is_new = !apps.contains_key(&key);
                 if is_new {
-                    if *budget == 0 {
-                        break;
-                    }
                     *budget -= 1;
                 }
                 apps.insert(
@@ -277,10 +297,14 @@ fn scan_level(
             }
             *inspect_budget -= 1;
             let path = entry.path();
-            let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_string) else {
+            let Some(raw_name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            if name.starts_with('.') {
+            if raw_name.starts_with('.') {
+                continue;
+            }
+            let name = sanitize_menu_name(raw_name);
+            if name.is_empty() {
                 continue;
             }
             let Ok(target) = fs::canonicalize(&path) else {

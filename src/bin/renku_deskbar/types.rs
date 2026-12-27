@@ -109,7 +109,13 @@ pub fn deskbar_bar_flags(always_on_top: bool) -> WindowFlags {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "shell overlay registry includes ControlCenter for programmatic launches and tests"
+    )
+)]
 pub enum ShellApp {
     Spotlight,
     MissionControl,
@@ -197,12 +203,14 @@ pub fn render_app_fallback_badge(name: &str, dim: f32) -> gpui::AnyElement {
         .into_any_element()
 }
 
-/// Bounded FIFO cache for loaded app icons (`<= max_entries`), returning any
+/// Bounded FIFO cache for loaded app icons (`<= max_entries`), memoizing both
+/// hits (`Some(img)`) and negative misses (`None`) so apps without Tracker HVIF
+/// icons never trigger repeated 60 FPS FFI/disk lookups (`DB-H1`). Returns any
 /// evicted or replaced `Arc<RenderImage>` so callers can drop it from GPU
 /// texture atlases via `window.drop_image(...)`.
 pub struct BoundedIconCache {
     max_entries: usize,
-    map: HashMap<String, Arc<RenderImage>>,
+    map: HashMap<String, Option<Arc<RenderImage>>>,
     order: VecDeque<String>,
 }
 
@@ -215,21 +223,27 @@ impl BoundedIconCache {
         }
     }
 
-    pub fn get(&self, key: &str) -> Option<Arc<RenderImage>> {
+    /// Returns `None` on cache miss, `Some(None)` on cached negative miss, or
+    /// `Some(Some(img))` on cached icon hit.
+    pub fn get(&self, key: &str) -> Option<Option<Arc<RenderImage>>> {
         self.map.get(key).cloned()
     }
 
-    pub fn insert(&mut self, key: String, value: Arc<RenderImage>) -> Option<Arc<RenderImage>> {
+    pub fn insert(
+        &mut self,
+        key: String,
+        value: Option<Arc<RenderImage>>,
+    ) -> Option<Arc<RenderImage>> {
         if key.is_empty() {
             return None;
         }
         if let Some(slot) = self.map.get_mut(&key) {
-            return Some(std::mem::replace(slot, value));
+            return std::mem::replace(slot, value);
         }
         let mut evicted = None;
         while self.map.len() >= self.max_entries {
             if let Some(oldest) = self.order.pop_front() {
-                if let Some(old) = self.map.remove(&oldest) {
+                if let Some(Some(old)) = self.map.remove(&oldest) {
                     evicted = Some(old);
                 }
             } else {

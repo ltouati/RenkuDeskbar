@@ -11,7 +11,7 @@ use renku_kit::{create_private_dir_all, user_home_dir};
 use std::fmt;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Typed error returned by [`acquire_instance`] so callers can cleanly exit on
 /// a live peer instance (`AlreadyRunning`) while failing closed on security or
@@ -48,14 +48,18 @@ pub fn pid_file_path(preview_mode: bool) -> PathBuf {
 }
 
 pub struct InstanceGuard {
-    _file: File,
+    file: File,
 }
 
-/// Acquires an exclusive non-blocking lock on `path` (refusing symlinks and
-/// non-regular files) and records the current PID while the guard is held.
-/// The kernel releases the lock automatically when `InstanceGuard` drops,
-/// avoiding inode-unlink races between concurrent launches.
-pub fn acquire_instance(path: PathBuf) -> Result<InstanceGuard, AcquireError> {
+impl Drop for InstanceGuard {
+    fn drop(&mut self) {
+        // Explicitly unlock before closing so any concurrent fork()->execve()
+        // child FD inheritance cannot retain the flock past guard teardown (DB-L8).
+        let _ = self.file.unlock();
+    }
+}
+
+fn open_validated_lock_file(path: &Path) -> Result<File, AcquireError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -68,9 +72,10 @@ pub fn acquire_instance(path: PathBuf) -> Result<InstanceGuard, AcquireError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        opts.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    let mut file = opts.open(&path).map_err(|e| {
+    let file = opts.open(path).map_err(|e| {
         #[cfg(unix)]
         if e.raw_os_error() == Some(libc::ELOOP) {
             return AcquireError::InvalidPath(format!(
@@ -90,6 +95,23 @@ pub fn acquire_instance(path: PathBuf) -> Result<InstanceGuard, AcquireError> {
             path.display()
         )));
     }
+    Ok(file)
+}
+
+/// Validates that `path` and its parent directory are safe (`0700` dir,
+/// non-symlink regular file) without taking the flock. Call before stopping a
+/// live Deskbar in `--replace` mode so invalid lock paths fail safely (DB-M2).
+pub fn validate_lock_path(path: &Path) -> Result<(), AcquireError> {
+    let _file = open_validated_lock_file(path)?;
+    Ok(())
+}
+
+/// Acquires an exclusive non-blocking lock on `path` (refusing symlinks and
+/// non-regular files) and records the current PID while the guard is held.
+/// The lock is explicitly unlocked on `Drop`, avoiding inode-unlink races and
+/// fork FD-inheritance leaks.
+pub fn acquire_instance(path: PathBuf) -> Result<InstanceGuard, AcquireError> {
+    let mut file = open_validated_lock_file(&path)?;
 
     match file.try_lock() {
         Ok(()) => {}
@@ -110,7 +132,7 @@ pub fn acquire_instance(path: PathBuf) -> Result<InstanceGuard, AcquireError> {
         .map_err(|e| AcquireError::Io(format!("write PID failed: {e}")))?;
     let _ = file.sync_all();
 
-    Ok(InstanceGuard { _file: file })
+    Ok(InstanceGuard { file })
 }
 
 #[cfg(test)]
@@ -147,6 +169,10 @@ mod tests {
             let target = dir.join("victim");
             fs::write(&target, b"keep").unwrap();
             std::os::unix::fs::symlink(&target, &symlink_lock).unwrap();
+            assert!(matches!(
+                validate_lock_path(&symlink_lock),
+                Err(AcquireError::InvalidPath(_))
+            ));
             assert!(matches!(
                 acquire_instance(symlink_lock),
                 Err(AcquireError::InvalidPath(_))

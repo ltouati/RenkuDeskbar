@@ -132,8 +132,8 @@ pub enum DeskbarIpcCommand {
     AutoHide(bool),
 }
 
-#[cfg(target_os = "haiku")]
-mod sys {
+#[cfg_attr(not(target_os = "haiku"), allow(dead_code))]
+mod abi {
     use std::ffi::c_char;
 
     #[repr(C)]
@@ -200,16 +200,25 @@ mod sys {
 
     const _: () = {
         assert!(std::mem::size_of::<DbTeamRaw>() == 1068);
+        assert!(std::mem::align_of::<DbTeamRaw>() == 4);
         assert!(std::mem::offset_of!(DbTeamRaw, signature) == 9);
         assert!(std::mem::offset_of!(DbTeamRaw, path) == 169);
         assert!(std::mem::offset_of!(DbTeamRaw, name) == 681);
         assert!(std::mem::offset_of!(DbTeamRaw, active_window_title) == 809);
         assert!(std::mem::size_of::<DbWindowRaw>() == 280);
+        assert!(std::mem::align_of::<DbWindowRaw>() == 4);
         assert!(std::mem::offset_of!(DbWindowRaw, frame_w) == 16);
         assert!(std::mem::offset_of!(DbWindowRaw, title) == 24);
         assert!(std::mem::size_of::<DbIpcCommandRaw>() == 12);
+        assert!(std::mem::align_of::<DbIpcCommandRaw>() == 4);
         assert!(std::mem::offset_of!(DbIpcCommandRaw, flag) == 8);
     };
+}
+
+#[cfg(target_os = "haiku")]
+mod sys {
+    pub use super::abi::{DbIpcCommandRaw, DbTeamRaw, DbWindowRaw};
+    use std::ffi::{c_char, c_void};
 
     unsafe extern "C" {
         pub fn renku_db_query_screen(
@@ -233,6 +242,16 @@ mod sys {
             token: i32,
             max_w: i32,
             max_h: i32,
+            out_bgra: *mut u8,
+            out_cap: i32,
+            out_w: *mut i32,
+            out_h: *mut i32,
+        ) -> i32;
+        pub fn renku_db_preview_session_create(max_w: i32, max_h: i32) -> *mut c_void;
+        pub fn renku_db_preview_session_destroy(handle: *mut c_void);
+        pub fn renku_db_preview_session_capture(
+            handle: *mut c_void,
+            token: i32,
             out_bgra: *mut u8,
             out_cap: i32,
             out_w: *mut i32,
@@ -481,6 +500,94 @@ pub fn sanitize_tray_dim(v: f32) -> f32 {
     }
 }
 
+/// Reusable hover-preview capture session holding a persistent C++ `BBitmap*`
+/// and BGRA scratch buffer so hovering over multi-window apps avoids per-card
+/// `app_server` `BBitmap` allocation/teardown IPC storms (`DB-M5`). Call
+/// [`Self::close`] inside `cx.on_app_quit` before `BApplication` exits.
+pub struct PreviewCaptureSession {
+    #[cfg(target_os = "haiku")]
+    raw: *mut std::ffi::c_void,
+    max_w: u32,
+    max_h: u32,
+    scratch: Vec<u8>,
+}
+
+impl PreviewCaptureSession {
+    pub fn new(max_w: u32, max_h: u32) -> Self {
+        let mw = max_w.clamp(32, 640);
+        let mh = max_h.clamp(32, 420);
+        let cap = (mw as usize).saturating_mul(mh as usize).saturating_mul(4);
+        Self {
+            #[cfg(target_os = "haiku")]
+            raw: std::ptr::null_mut(),
+            max_w: mw,
+            max_h: mh,
+            scratch: vec![0u8; cap],
+        }
+    }
+
+    pub fn close(&mut self) {
+        #[cfg(target_os = "haiku")]
+        if !self.raw.is_null() {
+            // SAFETY: `self.raw` was created by `renku_db_preview_session_create`
+            // and is cleared to null immediately so it can never be double-freed.
+            unsafe {
+                sys::renku_db_preview_session_destroy(self.raw);
+            }
+            self.raw = std::ptr::null_mut();
+        }
+    }
+
+    pub fn capture(&mut self, token: i32) -> Option<CapturedWindowPreview> {
+        #[cfg(target_os = "haiku")]
+        {
+            if self.raw.is_null() {
+                // SAFETY: Valid clamped dimensions (`32..=640`, `32..=420`) while BApplication is live.
+                self.raw = unsafe {
+                    sys::renku_db_preview_session_create(self.max_w as i32, self.max_h as i32)
+                };
+            }
+            if self.raw.is_null() {
+                return capture_window_preview(token, self.max_w, self.max_h);
+            }
+            let cap_i32 = i32::try_from(self.scratch.len()).ok()?;
+            let (mut out_w, mut out_h) = (0i32, 0i32);
+            // SAFETY: `self.raw` is a live session handle, `self.scratch` has
+            // `cap_i32` writable bytes, and `out_w`/`out_h` are stack locals.
+            let rc = unsafe {
+                sys::renku_db_preview_session_capture(
+                    self.raw,
+                    token,
+                    self.scratch.as_mut_ptr(),
+                    cap_i32,
+                    &mut out_w,
+                    &mut out_h,
+                )
+            };
+            if rc != 0 {
+                return None;
+            }
+            let used = validated_preview_byte_len(out_w, out_h, self.scratch.len())?;
+            Some(CapturedWindowPreview {
+                width: out_w as u32,
+                height: out_h as u32,
+                bgra: self.scratch[..used].to_vec(),
+            })
+        }
+        #[cfg(not(target_os = "haiku"))]
+        {
+            let _ = (token, self.max_w, self.max_h, self.scratch.len());
+            None
+        }
+    }
+}
+
+impl Drop for PreviewCaptureSession {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 pub fn capture_window_preview(token: i32, max_w: u32, max_h: u32) -> Option<CapturedWindowPreview> {
     #[cfg(target_os = "haiku")]
     {
@@ -550,10 +657,10 @@ pub fn quit_team(team_id: i32) {
     let _ = team_id;
 }
 
-pub fn launch_path(path: &str) -> bool {
+fn launch_path_bytes(path_bytes: &[u8]) -> bool {
     #[cfg(target_os = "haiku")]
     {
-        let Ok(c) = std::ffi::CString::new(path) else {
+        let Ok(c) = std::ffi::CString::new(path_bytes) else {
             return false;
         };
         // SAFETY: `c` is a valid NUL-terminated C string alive for the call.
@@ -561,9 +668,13 @@ pub fn launch_path(path: &str) -> bool {
     }
     #[cfg(not(target_os = "haiku"))]
     {
-        let _ = path;
+        let _ = path_bytes;
         false
     }
+}
+
+pub fn launch_path(path: &str) -> bool {
+    launch_path_bytes(path.as_bytes())
 }
 
 pub fn launch_signature(sig: &str) -> bool {
@@ -608,6 +719,14 @@ pub fn launch_shell_app(app_binary_name: &str, signature: &str) -> bool {
     let home_path = renku_kit::user_home_dir("/boot/home")
         .join("config/apps")
         .join(app_binary_name);
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        if launch_path_bytes(home_path.as_os_str().as_bytes()) {
+            return true;
+        }
+    }
+    #[cfg(not(unix))]
     if launch_path(&home_path.to_string_lossy()) {
         return true;
     }
@@ -812,7 +931,7 @@ pub fn system_power(reboot: bool) {
 /// Attaches the native Haiku `"Status"` (`BShelf`) replicant tray inside
 /// Window 0 (`"Deskbar"`) and asynchronously loads saved replicants from
 /// `/boot/home/config/settings/deskbar/replicants`.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "mirrors C ABI renku_db_replicant_tray_init parameters")]
 pub fn init_replicant_tray(
     x: f32,
     y: f32,
@@ -846,7 +965,7 @@ pub fn init_replicant_tray(
 
 /// Repositions, resizes, shows/hides, and re-themes the native `"Status"`
 /// replicant tray on Window 0's own looper thread (lock-free from Rust).
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "mirrors C ABI renku_db_replicant_tray_configure parameters")]
 pub fn configure_replicant_tray(
     x: f32,
     y: f32,
