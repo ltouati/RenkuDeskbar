@@ -54,7 +54,7 @@ jobs:
             head -n 5 "$f" | grep -q 'SPDX-License-Identifier' || { echo "Missing SPDX: $f"; exit 1; }
           done
           for f in \
-            src/bin/renku-deskbar.rs \
+            src/bin/renku_deskbar/main.rs \
             src/position.rs \
             src/pinned.rs \
             src/preview.rs \
