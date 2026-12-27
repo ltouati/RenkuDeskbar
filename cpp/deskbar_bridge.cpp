@@ -58,6 +58,7 @@
 #include <new>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 // Matches Haiku headers/private/app/MessengerPrivate.h (libbe.so exports _SetTo)
@@ -110,6 +111,7 @@ enum window_action {
 
 extern void do_window_action(int32 window_id, int32 action, BRect zoomRect, bool zoom);
 extern client_window_info* get_window_info(int32 token);
+extern int32* get_token_list(team_id app, int32* count);
 
 namespace BPrivate {
 extern status_t get_window_order(int32 workspace, int32** _tokens, int32* _count);
@@ -160,6 +162,8 @@ static const uint32 kMsgConfigShow = 'PrSh';
 // Internal messages dispatched asynchronously onto Window 0's RenkuReplicantTray
 static const uint32 kMsgLoadSavedReplicants = 'rldr';
 static const uint32 kMsgTrayConfigure = 'rtcf';
+static const uint32 kMsgRaiseDeskbar = 'Rrse';
+static const uint32 kMsgMoveDeskbar = 'Rmov';
 // Live settings & pinned-app reload broadcast from RenkuDeskbar Preferences
 static const uint32 kMsgReloadSettings = 'Rcfg';
 // Temporary Deskbar visibility toggle during workspace slide transitions
@@ -289,6 +293,7 @@ static bool gIpcPendingMask[kIpcCommandSlots] = {};
 static DeskbarIpcCommand gIpcPendingSlots[kIpcCommandSlots] = {};
 static BMessageFilter* gDeskbarFilter = nullptr;
 static BMessenger gTrayMessenger;
+static BMessenger gPopoverMessenger;
 
 static std::mutex gTrayMetricsMutex;
 static uint32_t gTrayCount = 0;
@@ -677,6 +682,52 @@ public:
 			case kMsgTrayConfigure:
 				_ApplyPendingConfigure();
 				return;
+
+			case kMsgRaiseDeskbar: {
+				bool alwaysOnTop = true;
+				{
+					std::lock_guard<std::mutex> lock(gIpcMutex);
+					alwaysOnTop = gIpcAlwaysOnTop;
+				}
+				if (!alwaysOnTop) {
+					if (BWindow* win = Window()) {
+						// Match Haiku TBarView::RaiseDeskbar(true): briefly elevate
+						// feel to bring Deskbar above normal windows without stealing focus.
+						if (win->Feel() == B_NORMAL_WINDOW_FEEL) {
+							win->SetFeel(B_FLOATING_ALL_WINDOW_FEEL);
+							win->SetFeel(B_NORMAL_WINDOW_FEEL);
+						}
+					}
+				}
+				return;
+			}
+
+			case kMsgMoveDeskbar: {
+				float x = 0.0f;
+				float y = 0.0f;
+				if (message->FindFloat("x", &x) == B_OK
+					&& message->FindFloat("y", &y) == B_OK
+					&& std::isfinite(x) && std::isfinite(y)) {
+					if (BWindow* win = Window()) {
+						BScreen screen(win);
+						BRect sf = screen.Frame();
+						BRect wf = win->Frame();
+						if (sf.IsValid()) {
+							float w = std::max(1.0f, wf.Width() + 1.0f);
+							float h = std::max(1.0f, wf.Height() + 1.0f);
+							// Allow sliding off-edge for Auto-Hide while keeping >= 1px visible.
+							float minX = sf.left - w + 1.0f;
+							float maxX = std::max(minX, sf.right);
+							float minY = sf.top - h + 1.0f;
+							float maxY = std::max(minY, sf.bottom);
+							x = std::clamp(x, minX, maxX);
+							y = std::clamp(y, minY, maxY);
+						}
+						win->MoveTo(x, y);
+					}
+				}
+				return;
+			}
 
 			case kMsgSetSlideHidden: {
 				bool hidden = false;
@@ -1738,6 +1789,15 @@ struct DbIpcCommandRaw {
 static_assert(sizeof(DbIpcCommandRaw) == 12, "DbIpcCommandRaw ABI mismatch");
 static_assert(offsetof(DbIpcCommandRaw, flag) == 8, "DbIpcCommandRaw::flag offset");
 
+struct DbRecentRaw {
+	int32_t category; // 0 = Application, 1 = Document, 2 = Folder
+	char    name[128];
+	char    path[1024];
+};
+static_assert(sizeof(DbRecentRaw) == 1156, "DbRecentRaw ABI mismatch");
+static_assert(offsetof(DbRecentRaw, name) == 4, "DbRecentRaw::name offset");
+static_assert(offsetof(DbRecentRaw, path) == 132, "DbRecentRaw::path offset");
+
 int32_t
 renku_db_query_screen(float* out_w, float* out_h, uint8_t* out_r, uint8_t* out_g, uint8_t* out_b)
 {
@@ -1823,34 +1883,48 @@ renku_db_list_teams(DbTeamRaw* out, int32_t max_count)
 	std::unordered_map<team_id, TeamWinStats> winStats;
 
 	int32 curWs = current_workspace();
-	int32* tokens = nullptr;
-	int32 tokenCount = 0;
-	if (BPrivate::get_window_order(-1, &tokens, &tokenCount) == B_OK
-		&& tokens != nullptr && tokenCount > 0) {
-		bool sawActive = false;
-		uint32 curMask = (curWs >= 0 && curWs < 32) ? (1u << static_cast<uint32>(curWs)) : 0xFFFFFFFFu;
-		for (int32 i = 0; i < tokenCount; ++i) {
-			client_window_info* info = get_window_info(tokens[i]);
-			if (info == nullptr)
-				continue;
-			if (!is_candidate_window(info, selfTeam)) {
+	int32 wsCount = std::clamp<int32>(count_workspaces(), 1, 32);
+	uint32 curMask = (curWs >= 0 && curWs < 32)
+		? (1u << static_cast<uint32>(curWs)) : 0xFFFFFFFFu;
+	std::unordered_set<int32> seenTokens;
+	bool sawActive = false;
+
+	auto scanWorkspaceOrder = [&](int32 ws, bool detectActive) {
+		int32* tokens = nullptr;
+		int32 tokenCount = 0;
+		if (BPrivate::get_window_order(ws, &tokens, &tokenCount) == B_OK
+			&& tokens != nullptr && tokenCount > 0) {
+			for (int32 i = 0; i < tokenCount; ++i) {
+				if (!seenTokens.insert(tokens[i]).second)
+					continue;
+				client_window_info* info = get_window_info(tokens[i]);
+				if (info == nullptr)
+					continue;
+				if (!is_candidate_window(info, selfTeam)) {
+					free(info);
+					continue;
+				}
+				auto& st = winStats[info->team];
+				st.count++;
+				bool onCurWs = (info->workspaces & curMask) != 0;
+				if (detectActive && !sawActive && onCurWs && !info->is_mini) {
+					sawActive = true;
+					st.active = true;
+					st.title = info->name;
+				} else if (st.title.empty()) {
+					st.title = info->name;
+				}
 				free(info);
-				continue;
 			}
-			auto& st = winStats[info->team];
-			st.count++;
-			bool onCurWs = (info->workspaces & curMask) != 0;
-			if (!sawActive && onCurWs && !info->is_mini) {
-				sawActive = true;
-				st.active = true;
-				st.title = info->name;
-			} else if (st.title.empty()) {
-				st.title = info->name;
-			}
-			free(info);
 		}
+		free(tokens);
+	};
+
+	scanWorkspaceOrder(curWs, true);
+	for (int32 ws = 0; ws < wsCount; ++ws) {
+		if (ws != curWs)
+			scanWorkspaceOrder(ws, false);
 	}
-	free(tokens);
 
 	BList teamList;
 	be_roster->GetAppList(&teamList);
@@ -1904,47 +1978,21 @@ renku_db_list_team_windows(const int32_t* team_ids, int32_t team_count,
 	if (get_thread_info(find_thread(nullptr), &ti) == B_OK)
 		selfTeam = ti.team;
 
-	int32* tokens = nullptr;
-	int32 tokenCount = 0;
-	if (BPrivate::get_window_order(-1, &tokens, &tokenCount) != B_OK
-		|| tokens == nullptr || tokenCount <= 0) {
-		free(tokens);
-		return 0;
-	}
-
 	int32 curWs = current_workspace();
 	uint32 curMask = (curWs >= 0 && curWs < 32) ? (1u << static_cast<uint32>(curWs)) : 0xFFFFFFFFu;
 	int32_t written = 0;
-	bool sawFront = false;
-	for (int32 i = 0; i < tokenCount && written < max_count; ++i) {
-		client_window_info* info = get_window_info(tokens[i]);
-		if (info == nullptr)
-			continue;
-		if (!is_candidate_window(info, selfTeam)) {
-			free(info);
-			continue;
-		}
-		bool matches = false;
-		for (int32_t t = 0; t < team_count; ++t) {
-			if (info->team == team_ids[t]) {
-				matches = true;
-				break;
-			}
-		}
-		if (!matches) {
-			free(info);
-			continue;
-		}
+	std::unordered_set<int32> seenTokens;
+
+	auto appendWindow = [&](const client_window_info* info, bool isActive) {
+		if (written >= max_count)
+			return;
 		DbWindowRaw& dst = out[written];
 		std::memset(&dst, 0, sizeof(dst));
 		dst.token = info->server_token;
 		dst.team = info->team;
 		dst.workspaces = info->workspaces;
 		dst.is_minimized = info->is_mini ? 1 : 0;
-		bool onCurWs = (info->workspaces & curMask) != 0;
-		dst.is_active = (!sawFront && onCurWs && !info->is_mini) ? 1 : 0;
-		if (onCurWs && !info->is_mini)
-			sawFront = true;
+		dst.is_active = isActive ? 1 : 0;
 		int64_t fw = static_cast<int64_t>(info->window_right)
 			- static_cast<int64_t>(info->window_left) + 1;
 		int64_t fh = static_cast<int64_t>(info->window_bottom)
@@ -1952,10 +2000,69 @@ renku_db_list_team_windows(const int32_t* team_ids, int32_t team_count,
 		dst.frame_w = static_cast<float>(std::clamp<int64_t>(fw, 0, 32768));
 		dst.frame_h = static_cast<float>(std::clamp<int64_t>(fh, 0, 32768));
 		copy_str(dst.title, sizeof(dst.title), info->name);
-		free(info);
 		written++;
+	};
+
+	// 1. Scan current workspace in exact front-to-back Z-order. Detect global
+	//    frontmost window BEFORE filtering by team_ids so background apps never
+	//    falsely report is_active=1 (C-3).
+	int32* tokens = nullptr;
+	int32 tokenCount = 0;
+	if (BPrivate::get_window_order(curWs, &tokens, &tokenCount) == B_OK
+		&& tokens != nullptr && tokenCount > 0) {
+		bool sawFront = false;
+		for (int32 i = 0; i < tokenCount && written < max_count; ++i) {
+			client_window_info* info = get_window_info(tokens[i]);
+			if (info == nullptr)
+				continue;
+			if (!is_candidate_window(info, selfTeam)) {
+				free(info);
+				continue;
+			}
+			bool onCurWs = (info->workspaces & curMask) != 0;
+			bool isGlobalFront = (!sawFront && onCurWs && !info->is_mini);
+			if (isGlobalFront)
+				sawFront = true;
+
+			bool matches = false;
+			for (int32_t t = 0; t < team_count; ++t) {
+				if (info->team == team_ids[t]) {
+					matches = true;
+					break;
+				}
+			}
+			if (matches && seenTokens.insert(info->server_token).second) {
+				appendWindow(info, isGlobalFront);
+			}
+			free(info);
+		}
 	}
 	free(tokens);
+
+	// 2. Append any windows belonging to these teams on OTHER workspaces (H-1)
+	//    so cross-workspace WS badges and click-to-focus work reliably.
+	for (int32_t t = 0; t < team_count && written < max_count; ++t) {
+		if (team_ids[t] <= 0 || team_ids[t] == selfTeam)
+			continue;
+		int32 cnt = 0;
+		int32* teamTokens = get_token_list(team_ids[t], &cnt);
+		if (teamTokens == nullptr || cnt <= 0) {
+			free(teamTokens);
+			continue;
+		}
+		for (int32 i = 0; i < cnt && written < max_count; ++i) {
+			if (!seenTokens.insert(teamTokens[i]).second)
+				continue;
+			client_window_info* info = get_window_info(teamTokens[i]);
+			if (info == nullptr)
+				continue;
+			if (is_candidate_window(info, selfTeam)) {
+				appendWindow(info, false);
+			}
+			free(info);
+		}
+		free(teamTokens);
+	}
 	return written;
 }
 
@@ -2090,13 +2197,50 @@ renku_db_preview_session_capture(void* handle, int32_t token,
 		*session->bmp, session->maxW, session->maxH, token, out_bgra, out_cap, out_w, out_h);
 }
 
+static bool
+has_parent_traversal(const char* p)
+{
+	if (p == nullptr)
+		return true;
+	const char* cur = p;
+	while (*cur != '\0') {
+		if (cur[0] == '.' && cur[1] == '.'
+			&& (cur == p || cur[-1] == '/')
+			&& (cur[2] == '\0' || cur[2] == '/')) {
+			return true;
+		}
+		++cur;
+	}
+	return false;
+}
+
+static bool
+validate_window_token(int32_t token)
+{
+	if (token <= 0)
+		return false;
+	thread_info ti;
+	team_id selfTeam = -1;
+	if (get_thread_info(find_thread(nullptr), &ti) == B_OK)
+		selfTeam = ti.team;
+	client_window_info* info = get_window_info(token);
+	if (info == nullptr)
+		return false;
+	bool ok = is_candidate_window(info, selfTeam);
+	free(info);
+	return ok;
+}
+
 int32_t
 renku_db_focus_window(int32_t token, uint32_t workspaces)
 {
+	if (!validate_window_token(token))
+		return -1;
 	int32 curWs = current_workspace();
+	int32 wsCount = std::clamp<int32>(count_workspaces(), 1, 32);
 	uint32 curMask = (curWs >= 0 && curWs < 32) ? (1u << static_cast<uint32>(curWs)) : 0u;
 	if (workspaces != 0 && (workspaces & curMask) == 0) {
-		for (int32 ws = 0; ws < 32; ++ws) {
+		for (int32 ws = 0; ws < wsCount; ++ws) {
 			if ((workspaces & (1u << static_cast<uint32>(ws))) != 0) {
 				activate_workspace(ws);
 				break;
@@ -2105,6 +2249,273 @@ renku_db_focus_window(int32_t token, uint32_t workspaces)
 	}
 	do_window_action(token, B_BRING_TO_FRONT, BRect(0, 0, 0, 0), false);
 	return 0;
+}
+
+int32_t
+renku_db_minimize_window(int32_t token)
+{
+	if (!validate_window_token(token))
+		return -1;
+	do_window_action(token, B_MINIMIZE_WINDOW, BRect(0, 0, 0, 0), false);
+	return 0;
+}
+
+int32_t
+renku_db_query_workspaces(int32_t* out_current, int32_t* out_count)
+{
+	int32 cnt = std::clamp<int32>(count_workspaces(), 1, 32);
+	int32 cur = std::clamp<int32>(current_workspace(), 0, cnt - 1);
+	if (out_current != nullptr)
+		*out_current = cur;
+	if (out_count != nullptr)
+		*out_count = cnt;
+	return 0;
+}
+
+int32_t
+renku_db_activate_workspace(int32_t index)
+{
+	int32 cnt = std::clamp<int32>(count_workspaces(), 1, 32);
+	if (index < 0 || index >= cnt)
+		return -1;
+	activate_workspace(index);
+	return 0;
+}
+
+int32_t
+renku_db_raise_deskbar_window(void)
+{
+	BMessenger target;
+	{
+		std::lock_guard<std::mutex> lock(gIpcMutex);
+		target = gTrayMessenger;
+	}
+	if (!target.IsValid())
+		return -1;
+	BMessage msg(kMsgRaiseDeskbar);
+	return target.SendMessage(&msg, static_cast<BHandler*>(nullptr),
+		kIpcTimeout) == B_OK ? 0 : -2;
+}
+
+int32_t
+renku_db_move_deskbar_window(float x, float y)
+{
+	if (!std::isfinite(x) || !std::isfinite(y))
+		return -1;
+	BMessenger target;
+	{
+		std::lock_guard<std::mutex> lock(gIpcMutex);
+		target = gTrayMessenger;
+	}
+	if (!target.IsValid())
+		return -2;
+	BMessage msg(kMsgMoveDeskbar);
+	msg.AddFloat("x", x);
+	msg.AddFloat("y", y);
+	return target.SendMessage(&msg, static_cast<BHandler*>(nullptr),
+		kIpcTimeout) == B_OK ? 0 : -3;
+}
+
+int32_t
+renku_db_launch_with_files(const char* app_path, const char* app_sig,
+	const char* const* file_paths, int32_t file_count)
+{
+	if (be_roster == nullptr || file_paths == nullptr
+		|| file_count <= 0 || file_count > 32) {
+		return -1;
+	}
+	BMessage refs(B_REFS_RECEIVED);
+	int32 added = 0;
+	for (int32_t i = 0; i < file_count; ++i) {
+		const char* fp = file_paths[i];
+		if (fp == nullptr || fp[0] != '/' || has_parent_traversal(fp))
+			continue;
+		// Paths are already canonicalized by Rust; avoid re-traversing symlinks.
+		BEntry fe(fp, false);
+		entry_ref fref;
+		if (fe.InitCheck() == B_OK && fe.Exists()
+			&& (fe.IsFile() || fe.IsDirectory())
+			&& fe.GetRef(&fref) == B_OK) {
+			if (refs.AddRef("refs", &fref) == B_OK)
+				added++;
+		}
+	}
+	if (added == 0)
+		return -2;
+
+	status_t st = B_ERROR;
+	team_id team = -1;
+	if (app_path != nullptr && app_path[0] == '/' && !has_parent_traversal(app_path)) {
+		BEntry ae(app_path, true);
+		entry_ref aref;
+		if (ae.InitCheck() == B_OK && ae.Exists() && ae.IsFile()
+			&& ae.GetRef(&aref) == B_OK) {
+			struct stat aStat = {};
+			bool isExec = (ae.GetStat(&aStat) == B_OK && (aStat.st_mode & 0111) != 0);
+			bool hasSig = false;
+			BFile aFile(&ae, B_READ_ONLY);
+			if (aFile.InitCheck() == B_OK) {
+				BAppFileInfo aInfo(&aFile);
+				char sigBuf[B_MIME_TYPE_LENGTH] = {};
+				hasSig = (aInfo.InitCheck() == B_OK
+					&& aInfo.GetSignature(sigBuf) == B_OK && sigBuf[0] != '\0');
+			}
+			if (isExec || hasSig) {
+				st = be_roster->Launch(&aref, &refs, &team);
+				if (st == B_ALREADY_RUNNING)
+					team = be_roster->TeamFor(&aref);
+			}
+		}
+	}
+	if (st != B_OK && st != B_ALREADY_RUNNING
+		&& app_sig != nullptr
+		&& std::strncmp(app_sig, "application/", 12) == 0
+		&& std::strlen(app_sig) < B_MIME_TYPE_LENGTH) {
+		st = be_roster->Launch(app_sig, &refs, &team);
+		if (st == B_ALREADY_RUNNING)
+			team = be_roster->TeamFor(app_sig);
+	}
+	if (st == B_ALREADY_RUNNING && team > 0) {
+		// BRoster::Launch already delivered the B_REFS_RECEIVED message to
+		// the running single-launch team; just bring it to front.
+		be_roster->ActivateApp(team);
+		return 0;
+	}
+	return (st == B_OK) ? 0 : static_cast<int32_t>(st);
+}
+
+int32_t
+renku_db_init_popover_handle(void)
+{
+	if (be_app == nullptr)
+		return -1;
+	BMessenger found;
+	if (be_app->LockWithTimeout(kIpcTimeout) != B_OK)
+		return -2;
+	int32 count = be_app->CountWindows();
+	for (int32 i = 0; i < count; ++i) {
+		BWindow* win = be_app->WindowAt(i);
+		if (win == nullptr)
+			continue;
+		if (win->LockWithTimeout(20000) == B_OK) {
+			bool matched = (win->Title() != nullptr
+				&& std::strcmp(win->Title(), "DeskbarPopover") == 0
+				&& win->FindView("renku_gpui_surface") != nullptr);
+			if (matched) {
+				// Construct BMessenger WHILE win is still locked to eliminate UAF/TOCTOU (SEC-H2).
+				found = BMessenger(nullptr, win);
+			}
+			win->Unlock();
+			if (matched)
+				break;
+		}
+	}
+	be_app->Unlock();
+	if (!found.IsValid())
+		return -3;
+	std::lock_guard<std::mutex> lock(gIpcMutex);
+	gPopoverMessenger = found;
+	return 0;
+}
+
+int32_t
+renku_db_set_popover_focusable(int32_t focusable)
+{
+	BMessenger winMessenger;
+	{
+		std::lock_guard<std::mutex> lock(gIpcMutex);
+		winMessenger = gPopoverMessenger;
+	}
+	if (!winMessenger.IsValid())
+		return -1;
+	if (winMessenger.LockTargetWithTimeout(50000) != B_OK)
+		return -2;
+	BLooper* looper = nullptr;
+	winMessenger.Target(&looper);
+	BWindow* popWin = dynamic_cast<BWindow*>(looper);
+	if (popWin == nullptr) {
+		if (looper != nullptr)
+			looper->Unlock();
+		return -3;
+	}
+	uint32 flags = popWin->Flags();
+	if (focusable != 0) {
+		if ((flags & B_AVOID_FOCUS) != 0)
+			popWin->SetFlags(flags & ~B_AVOID_FOCUS);
+		if (!popWin->IsHidden())
+			popWin->Activate(true);
+	} else {
+		if ((flags & B_AVOID_FOCUS) == 0)
+			popWin->SetFlags(flags | B_AVOID_FOCUS);
+		if (!popWin->IsHidden() && popWin->IsActive())
+			popWin->Activate(false);
+	}
+	popWin->Unlock();
+	return 0;
+}
+
+int32_t
+renku_db_list_recent_items(DbRecentRaw* out, int32_t max_count)
+{
+	if (be_roster == nullptr || out == nullptr || max_count <= 0)
+		return 0;
+
+	int32_t written = 0;
+	std::unordered_set<std::string> seenPaths;
+	auto appendRefs = [&](const BMessage& msg, int32_t category, int32_t cap) {
+		entry_ref ref;
+		int32_t addedForCat = 0;
+		for (int32 i = 0;
+			written < max_count && addedForCat < cap
+				&& msg.FindRef("refs", i, &ref) == B_OK;
+			++i) {
+			BEntry entry(&ref, true);
+			if (entry.InitCheck() != B_OK || !entry.Exists())
+				continue;
+			if (category == 2) {
+				if (!entry.IsDirectory())
+					continue;
+			} else {
+				if (!entry.IsFile())
+					continue;
+			}
+			BPath path;
+			if (entry.GetPath(&path) != B_OK || path.Path() == nullptr)
+				continue;
+			const char* fullPath = path.Path();
+			size_t pathLen = std::strlen(fullPath);
+			if (pathLen == 0 || fullPath[0] != '/'
+				|| pathLen >= sizeof(DbRecentRaw::path)) {
+				continue;
+			}
+			const char* leaf = path.Leaf();
+			if (leaf == nullptr || leaf[0] == '\0' || leaf[0] == '.')
+				continue;
+			if (!seenPaths.insert(std::string(fullPath, pathLen)).second)
+				continue;
+			DbRecentRaw& dst = out[written];
+			std::memset(&dst, 0, sizeof(dst));
+			dst.category = category;
+			copy_str(dst.name, sizeof(dst.name), leaf);
+			copy_str(dst.path, sizeof(dst.path), fullPath);
+			written++;
+			addedForCat++;
+		}
+	};
+
+	BMessage appsMsg;
+	be_roster->GetRecentApps(&appsMsg, 10);
+	appendRefs(appsMsg, 0, 8);
+
+	BMessage docsMsg;
+	be_roster->GetRecentDocuments(&docsMsg, 12);
+	appendRefs(docsMsg, 1, 10);
+
+	BMessage foldersMsg;
+	be_roster->GetRecentFolders(&foldersMsg, 10);
+	appendRefs(foldersMsg, 2, 8);
+
+	return written;
 }
 
 int32_t
@@ -2358,7 +2769,8 @@ renku_db_watcher_stop(void)
 }
 
 int32_t
-renku_db_ipc_install(int32_t initial_location, uint8_t expanded, uint8_t always_on_top)
+renku_db_ipc_install(int32_t initial_location, uint8_t expanded,
+	uint8_t always_on_top, uint8_t auto_raise, uint8_t auto_hide)
 {
 	if (be_app == nullptr)
 		return -1;
@@ -2367,6 +2779,8 @@ renku_db_ipc_install(int32_t initial_location, uint8_t expanded, uint8_t always_
 		gIpcLocation = (initial_location >= 0 && initial_location <= 5) ? initial_location : 1;
 		gIpcExpanded = (expanded != 0);
 		gIpcAlwaysOnTop = (always_on_top != 0);
+		gIpcAutoRaise = (auto_raise != 0);
+		gIpcAutoHide = (auto_hide != 0);
 	}
 	if (be_app->Lock()) {
 		if (gDeskbarFilter == nullptr) {
@@ -2395,13 +2809,16 @@ renku_db_ipc_uninstall(void)
 }
 
 void
-renku_db_ipc_update_state(int32_t location, uint8_t expanded, uint8_t always_on_top)
+renku_db_ipc_update_state(int32_t location, uint8_t expanded,
+	uint8_t always_on_top, uint8_t auto_raise, uint8_t auto_hide)
 {
 	std::lock_guard<std::mutex> lock(gIpcMutex);
 	if (location >= 0 && location <= 5)
 		gIpcLocation = location;
 	gIpcExpanded = (expanded != 0);
 	gIpcAlwaysOnTop = (always_on_top != 0);
+	gIpcAutoRaise = (auto_raise != 0);
+	gIpcAutoHide = (auto_hide != 0);
 }
 
 int32_t

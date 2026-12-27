@@ -150,10 +150,88 @@ impl ScreenRect {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum DeskbarDensity {
+    Compact,
+    #[default]
+    Standard,
+    Large,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DensityMetrics {
+    pub bar_h: f32,
+    pub vert_w: f32,
+    pub pin_tile_w: f32,
+    pub pin_tile_h: f32,
+    pub pin_icon: f32,
+    pub pill_h: f32,
+    pub pill_max_w: f32,
+    pub pill_icon: f32,
+    pub btn_size: f32,
+    pub font_size: f32,
+}
+
+impl DeskbarDensity {
+    pub const ALL: [Self; 3] = [Self::Compact, Self::Standard, Self::Large];
+
+    pub fn label_key(self) -> &'static str {
+        match self {
+            Self::Compact => "Compact",
+            Self::Standard => "Standard",
+            Self::Large => "Large",
+        }
+    }
+
+    pub const fn metrics(self) -> DensityMetrics {
+        match self {
+            Self::Compact => DensityMetrics {
+                bar_h: 36.0,
+                vert_w: 172.0,
+                pin_tile_w: 32.0,
+                pin_tile_h: 30.0,
+                pin_icon: 22.0,
+                pill_h: 26.0,
+                pill_max_w: 142.0,
+                pill_icon: 16.0,
+                btn_size: 26.0,
+                font_size: 11.5,
+            },
+            Self::Standard => DensityMetrics {
+                bar_h: HORIZONTAL_BAR_HEIGHT,
+                vert_w: VERTICAL_BAR_WIDTH,
+                pin_tile_w: 38.0,
+                pin_tile_h: 36.0,
+                pin_icon: 26.0,
+                pill_h: 30.0,
+                pill_max_w: 156.0,
+                pill_icon: 18.0,
+                btn_size: 30.0,
+                font_size: 12.0,
+            },
+            Self::Large => DensityMetrics {
+                bar_h: 52.0,
+                vert_w: 208.0,
+                pin_tile_w: 44.0,
+                pin_tile_h: 42.0,
+                pin_icon: 32.0,
+                pill_h: 36.0,
+                pill_max_w: 172.0,
+                pill_icon: 22.0,
+                btn_size: 34.0,
+                font_size: 13.0,
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeskbarSettings {
     #[serde(default)]
     pub position: DeskbarPosition,
+    #[serde(default)]
+    pub density: DeskbarDensity,
     #[serde(default = "default_true")]
     pub expanded: bool,
     #[serde(default = "default_true")]
@@ -178,6 +256,7 @@ impl Default for DeskbarSettings {
     fn default() -> Self {
         Self {
             position: DeskbarPosition::Bottom,
+            density: DeskbarDensity::Standard,
             expanded: true,
             always_on_top: true,
             auto_raise: false,
@@ -245,40 +324,61 @@ pub fn compute_bar_rect_with_tray_height(
     running_count: usize,
     vertical_tray_content_h: f32,
 ) -> ScreenRect {
+    compute_bar_rect_with_density(
+        screen,
+        position,
+        DeskbarDensity::Standard,
+        expanded,
+        pinned_count,
+        running_count,
+        vertical_tray_content_h,
+    )
+}
+
+/// Computes the Deskbar screen rectangle accounting for density (`Compact`,
+/// `Standard`, `Large`) and the live multi-row native replicant tray height.
+pub fn compute_bar_rect_with_density(
+    screen: ScreenRect,
+    position: DeskbarPosition,
+    density: DeskbarDensity,
+    expanded: bool,
+    pinned_count: usize,
+    running_count: usize,
+    vertical_tray_content_h: f32,
+) -> ScreenRect {
     let sx = finite_or(screen.x, 0.0);
     let sy = finite_or(screen.y, 0.0);
     let sw = finite_or(screen.w, 1280.0).max(640.0);
     let sh = finite_or(screen.h, 800.0).max(400.0);
     let tray_h = finite_or(vertical_tray_content_h, 0.0).clamp(0.0, sh);
+    let dm = density.metrics();
     match position {
-        DeskbarPosition::Top => ScreenRect::new(sx, sy, sw, HORIZONTAL_BAR_HEIGHT),
-        DeskbarPosition::Bottom => ScreenRect::new(
-            sx,
-            sy + (sh - HORIZONTAL_BAR_HEIGHT).max(0.0),
-            sw,
-            HORIZONTAL_BAR_HEIGHT,
-        ),
+        DeskbarPosition::Top => ScreenRect::new(sx, sy, sw, dm.bar_h),
+        DeskbarPosition::Bottom => {
+            ScreenRect::new(sx, sy + (sh - dm.bar_h).max(0.0), sw, dm.bar_h)
+        }
         DeskbarPosition::LeftTop
         | DeskbarPosition::RightTop
         | DeskbarPosition::LeftBottom
         | DeskbarPosition::RightBottom => {
-            let w = VERTICAL_BAR_WIDTH.min(sw * 0.35);
+            let w = dm.vert_w.min(sw * 0.35);
             let status_h = crate::replicants::vertical_status_tray_height(tray_h);
+            let pin_row_h = dm.pin_tile_h + 2.0;
+            let run_row_h = dm.pill_h;
             let h = if expanded {
-                // Snug fit: header (40) + status tray (clock + replicants) + pinned grid + optional running rows
                 let pin_rows = pinned_count.div_ceil(4).max(1) as f32;
-                let pins_h = pin_rows * 38.0 + (pin_rows - 1.0) * 4.0 + 16.0;
+                let pins_h = pin_rows * pin_row_h + (pin_rows - 1.0) * 4.0 + 16.0;
                 let run_h = if running_count > 0 {
                     let r = running_count as f32;
-                    1.0 + r * 30.0 + (r - 1.0) * 3.0 + 10.0
+                    1.0 + r * run_row_h + (r - 1.0) * 3.0 + 10.0
                 } else {
                     0.0
                 };
                 let desired = crate::replicants::VERTICAL_HEADER_HEIGHT + status_h + pins_h + run_h;
                 desired.clamp(VERTICAL_MIN_HEIGHT, sh)
             } else {
-                // Compact corner mode: header + tray + single row of pinned icons
-                let desired: f32 = crate::replicants::VERTICAL_HEADER_HEIGHT + status_h + 58.0;
+                let desired: f32 =
+                    crate::replicants::VERTICAL_HEADER_HEIGHT + status_h + pin_row_h + 20.0;
                 desired.clamp(140.0, sh)
             };
             let x = if position.is_left() {
@@ -294,6 +394,38 @@ pub fn compute_bar_rect_with_tray_height(
             ScreenRect::new(x, y, w, h)
         }
     }
+}
+
+/// Computes the exact width of a single pinned icon tile in a 4-column vertical
+/// Deskbar rail, accounting for the `1px` edge border, `16px` horizontal grid
+/// padding (`px(8.0)` × 2), and `12px` inter-tile gaps (`4px` × 3).
+pub fn vertical_pin_tile_width(bar_w: f32) -> f32 {
+    let w = finite_or(bar_w, VERTICAL_BAR_WIDTH).max(150.0);
+    ((w - 1.0 - 16.0 - 12.0) / 4.0).floor().max(32.0)
+}
+
+/// Computes how many unpinned running-app pills fit inside `available_w` on a
+/// horizontal bar, reserving `overflow_btn_w` whenever any apps overflow.
+pub fn compute_horizontal_running_visible_count(
+    available_w: f32,
+    total_running: usize,
+    pill_w: f32,
+    pill_gap: f32,
+    overflow_btn_w: f32,
+) -> usize {
+    if total_running == 0 {
+        return 0;
+    }
+    let avail = finite_or(available_w, 0.0).max(0.0);
+    let gap = finite_or(pill_gap, 4.0).max(0.0);
+    let stride = finite_or(pill_w, 120.0).max(40.0) + gap;
+    let total_need = (total_running as f32) * stride - gap;
+    if total_need <= avail {
+        return total_running;
+    }
+    let usable = (avail - finite_or(overflow_btn_w, 44.0).max(24.0) - gap).max(0.0);
+    let fit = ((usable + gap) / stride).floor() as usize;
+    fit.min(total_running.saturating_sub(1))
 }
 
 /// Computes the screen-coordinate rectangle for a floating popover (Window
@@ -313,8 +445,8 @@ pub fn compute_popover_rect(
     let sy = finite_or(screen.y, 0.0);
     let sw = finite_or(screen.w, 1280.0).max(320.0);
     let sh = finite_or(screen.h, 800.0).max(240.0);
-    let pw = finite_or(popover_w, 240.0).clamp(120.0, (sw - SCREEN_MARGIN * 2.0).max(120.0));
-    let ph = finite_or(popover_h, 160.0).clamp(60.0, (sh - SCREEN_MARGIN * 2.0).max(60.0));
+    let pw = finite_or(popover_w, 240.0).clamp(72.0, (sw - SCREEN_MARGIN * 2.0).max(72.0));
+    let ph = finite_or(popover_h, 160.0).clamp(28.0, (sh - SCREEN_MARGIN * 2.0).max(28.0));
     let anchor_screen = ScreenRect::new(
         finite_or(bar_rect.x, sx) + finite_or(anchor_local.x, 0.0),
         finite_or(bar_rect.y, sy) + finite_or(anchor_local.y, 0.0),
@@ -510,6 +642,7 @@ mod tests {
         let path = dir.join("settings.json");
         let orig = DeskbarSettings {
             position: DeskbarPosition::RightTop,
+            density: DeskbarDensity::Large,
             expanded: true,
             always_on_top: false,
             auto_raise: true,
@@ -522,5 +655,55 @@ mod tests {
         let loaded = DeskbarSettings::load(&path);
         assert_eq!(loaded, orig);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn density_metrics_scale_bar_rects_and_horizontal_overflow_reserves_pill() {
+        let screen = ScreenRect::new(0.0, 0.0, 1920.0, 1080.0);
+        let compact = compute_bar_rect_with_density(
+            screen,
+            DeskbarPosition::Bottom,
+            DeskbarDensity::Compact,
+            true,
+            5,
+            2,
+            24.0,
+        );
+        let large = compute_bar_rect_with_density(
+            screen,
+            DeskbarPosition::Bottom,
+            DeskbarDensity::Large,
+            true,
+            5,
+            2,
+            24.0,
+        );
+        assert_eq!(compact.h, 36.0);
+        assert_eq!(large.h, 52.0);
+        assert_eq!(compact.y, 1080.0 - 36.0);
+        assert_eq!(large.y, 1080.0 - 52.0);
+
+        assert_eq!(
+            compute_horizontal_running_visible_count(400.0, 3, 120.0, 4.0, 44.0),
+            3
+        );
+        assert_eq!(
+            compute_horizontal_running_visible_count(400.0, 5, 120.0, 4.0, 44.0),
+            2
+        );
+        assert_eq!(
+            compute_horizontal_running_visible_count(20.0, 4, 120.0, 4.0, 44.0),
+            0
+        );
+
+        // Verify 4-column vertical pin grid fits inside bar width minus 1px border & 16px pad
+        for density in DeskbarDensity::ALL {
+            let bw = density.metrics().vert_w;
+            let tw = vertical_pin_tile_width(bw);
+            assert!(
+                4.0 * tw + 12.0 <= bw - 1.0 - 16.0,
+                "4 vertical pin tiles overflow {density:?} rail ({bw}px): tile={tw}px"
+            );
+        }
     }
 }

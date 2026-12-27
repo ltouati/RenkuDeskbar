@@ -26,8 +26,23 @@ pub const MENU_SLIDE_DURATION_SECS: f32 = 0.18;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuSection {
     Applications,
+    Recent,
     Preferences,
     Position,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecentCategory {
+    Application,
+    Document,
+    Folder,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecentItem {
+    pub name: String,
+    pub path: String,
+    pub category: RecentCategory,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -160,20 +175,22 @@ impl MenuFolderNav {
     }
 }
 
+/// Returns `true` for control characters or Unicode bidirectional override/isolate
+/// characters that must be stripped or rejected from untrusted filenames and UI inputs.
+pub fn is_unsafe_ui_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
 fn sanitize_menu_name(raw: &str) -> String {
-    raw.chars()
-        .filter(|&c| {
-            !c.is_control()
-                && !matches!(
-                    c,
-                    '\u{061C}'
-                        | '\u{200E}'
-                        | '\u{200F}'
-                        | '\u{202A}'..='\u{202E}'
-                        | '\u{2066}'..='\u{2069}'
-                )
-        })
-        .collect()
+    raw.chars().filter(|&c| !is_unsafe_ui_char(c)).collect()
 }
 
 fn is_executable_file(path: &std::path::Path) -> bool {
@@ -225,11 +242,8 @@ fn scan_level(
             let Some(raw_name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            if raw_name.starts_with('.') {
-                continue;
-            }
             let name = sanitize_menu_name(raw_name);
-            if name.is_empty() {
+            if raw_name.starts_with('.') || name.is_empty() || name.starts_with('.') {
                 continue;
             }
             // Skip broken symlinks cleanly rather than surfacing dead entries
@@ -300,11 +314,8 @@ fn scan_level(
             let Some(raw_name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            if raw_name.starts_with('.') {
-                continue;
-            }
             let name = sanitize_menu_name(raw_name);
-            if name.is_empty() {
+            if raw_name.starts_with('.') || name.is_empty() || name.starts_with('.') {
                 continue;
             }
             let Ok(target) = fs::canonicalize(&path) else {
@@ -371,6 +382,34 @@ fn scan_level(
 
 /// Scans Deskbar menu overlay directories recursively (merging matching folders
 /// such as `Linux` across system and user layers) plus optional flat fallback
+/// executable directories, sharing caller-owned `visited`/`budget`/`inspect_budget`.
+fn scan_menu_tree_with_state(
+    menu_dirs: &[PathBuf],
+    flat_fallback_dirs: &[PathBuf],
+    is_preference: bool,
+    start_depth: usize,
+    visited: &mut HashSet<PathBuf>,
+    budget: &mut usize,
+    inspect_budget: &mut usize,
+) -> Vec<MenuAppEntry> {
+    for d in menu_dirs {
+        if let Ok(canon) = fs::canonicalize(d) {
+            visited.insert(canon);
+        }
+    }
+    scan_level(
+        menu_dirs,
+        flat_fallback_dirs,
+        is_preference,
+        start_depth,
+        visited,
+        budget,
+        inspect_budget,
+    )
+}
+
+/// Scans Deskbar menu overlay directories recursively (merging matching folders
+/// such as `Linux` across system and user layers) plus optional flat fallback
 /// executable directories.
 pub fn scan_menu_tree(
     menu_dirs: &[PathBuf],
@@ -378,14 +417,9 @@ pub fn scan_menu_tree(
     is_preference: bool,
 ) -> Vec<MenuAppEntry> {
     let mut visited = HashSet::new();
-    for d in menu_dirs {
-        if let Ok(canon) = fs::canonicalize(d) {
-            visited.insert(canon);
-        }
-    }
     let mut budget = MAX_MENU_ENTRIES;
     let mut inspect_budget = MAX_INSPECTED_ENTRIES;
-    scan_level(
+    scan_menu_tree_with_state(
         menu_dirs,
         flat_fallback_dirs,
         is_preference,
@@ -403,6 +437,246 @@ pub fn scan_menu_dirs(dirs: &[PathBuf], is_preference: bool) -> Vec<MenuAppEntry
     scan_menu_tree(dirs, &[], is_preference)
 }
 
+/// Recursively collects and filters entries across Applications, Preferences,
+/// and Recent items for instant type-to-filter search in the Renku Menu.
+/// Ranks prefix matches ahead of substring matches and deduplicates by path.
+pub fn filter_menu_entries(
+    apps: &[MenuAppEntry],
+    prefs: &[MenuAppEntry],
+    recent: &[RecentItem],
+    query: &str,
+    max_results: usize,
+) -> Vec<MenuAppEntry> {
+    let q: String = query
+        .trim()
+        .chars()
+        .filter(|&c| !is_unsafe_ui_char(c))
+        .take(128)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if q.is_empty() || max_results == 0 {
+        return Vec::new();
+    }
+
+    let mut seen_paths: HashSet<String> = HashSet::new();
+    let mut prefix_hits: Vec<MenuAppEntry> = Vec::new();
+    let mut substr_hits: Vec<MenuAppEntry> = Vec::new();
+
+    fn walk(
+        entries: &[MenuAppEntry],
+        q: &str,
+        seen: &mut HashSet<String>,
+        prefix: &mut Vec<MenuAppEntry>,
+        substr: &mut Vec<MenuAppEntry>,
+    ) {
+        for e in entries {
+            if e.is_folder {
+                walk(&e.children, q, seen, prefix, substr);
+                continue;
+            }
+            let lower = e.name.to_ascii_lowercase();
+            if lower.contains(q) && seen.insert(e.path.clone()) {
+                if lower.starts_with(q) {
+                    prefix.push(e.clone());
+                } else {
+                    substr.push(e.clone());
+                }
+            }
+        }
+    }
+
+    walk(apps, &q, &mut seen_paths, &mut prefix_hits, &mut substr_hits);
+    walk(prefs, &q, &mut seen_paths, &mut prefix_hits, &mut substr_hits);
+
+    for r in recent {
+        let lower = r.name.to_ascii_lowercase();
+        if lower.contains(&q) && seen_paths.insert(r.path.clone()) {
+            let entry = MenuAppEntry {
+                name: r.name.clone(),
+                path: r.path.clone(),
+                is_preference: false,
+                is_folder: false,
+                children: Vec::new(),
+            };
+            if lower.starts_with(&q) {
+                prefix_hits.push(entry);
+            } else {
+                substr_hits.push(entry);
+            }
+        }
+    }
+
+    prefix_hits.sort_by_key(|a| a.name.to_ascii_lowercase());
+    substr_hits.sort_by_key(|a| a.name.to_ascii_lowercase());
+    prefix_hits.extend(substr_hits);
+    prefix_hits.truncate(max_results);
+    prefix_hits
+}
+
+fn scan_haiku_menu_extras_with_state(
+    applet_dirs: &[PathBuf],
+    demo_dirs: &[PathBuf],
+    user_menu_root: &std::path::Path,
+    visited: &mut HashSet<PathBuf>,
+    budget: &mut usize,
+    inspect_budget: &mut usize,
+) -> Vec<MenuAppEntry> {
+    if *budget == 0 || *inspect_budget == 0 {
+        return Vec::new();
+    }
+    if let Ok(canon_root) = fs::canonicalize(user_menu_root) {
+        visited.insert(canon_root);
+    }
+
+    let mut extras = Vec::new();
+    let applets = scan_menu_tree_with_state(
+        applet_dirs,
+        &[],
+        false,
+        1,
+        visited,
+        budget,
+        inspect_budget,
+    );
+    if !applets.is_empty() && *budget > 0 {
+        *budget = budget.saturating_sub(1);
+        extras.push(MenuAppEntry {
+            name: "Desktop applets".to_string(),
+            path: applet_dirs
+                .first()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            is_preference: false,
+            is_folder: true,
+            children: applets,
+        });
+    }
+    let demos = scan_menu_tree_with_state(
+        demo_dirs,
+        &[],
+        false,
+        1,
+        visited,
+        budget,
+        inspect_budget,
+    );
+    if !demos.is_empty() && *budget > 0 {
+        *budget = budget.saturating_sub(1);
+        extras.push(MenuAppEntry {
+            name: "Demos".to_string(),
+            path: demo_dirs
+                .first()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            is_preference: false,
+            is_folder: true,
+            children: demos,
+        });
+    }
+
+    // Custom user items directly in ~/config/settings/deskbar/menu/ (excluding
+    // the standard top-level category directories so nothing duplicates),
+    // strictly sharing the global visited/budget/inspect_budget bounds (SEC-H1).
+    if *budget > 0
+        && *inspect_budget > 0
+        && let Ok(entries) = fs::read_dir(user_menu_root)
+    {
+        let mut custom_map: BTreeMap<String, MenuAppEntry> = BTreeMap::new();
+        for entry in entries.flatten().take(256) {
+            if *budget == 0 || *inspect_budget == 0 {
+                break;
+            }
+            *inspect_budget -= 1;
+            let path = entry.path();
+            let Some(raw_name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let name = sanitize_menu_name(raw_name);
+            if raw_name.starts_with('.') || name.is_empty() || name.starts_with('.') {
+                continue;
+            }
+            let key = name.to_ascii_lowercase();
+            if matches!(
+                key.as_str(),
+                "applications" | "preferences" | "desktop applets" | "demos"
+            ) {
+                continue;
+            }
+            if custom_map.contains_key(&key) {
+                continue;
+            }
+            let Ok(target) = fs::canonicalize(&path) else {
+                continue;
+            };
+            if target.is_dir() {
+                if !visited.insert(target.clone()) {
+                    continue;
+                }
+                *budget -= 1;
+                let children = scan_level(
+                    std::slice::from_ref(&target),
+                    &[],
+                    false,
+                    1,
+                    visited,
+                    budget,
+                    inspect_budget,
+                );
+                custom_map.insert(
+                    key,
+                    MenuAppEntry {
+                        name,
+                        path: path.to_string_lossy().into_owned(),
+                        is_preference: false,
+                        is_folder: true,
+                        children,
+                    },
+                );
+            } else if target.is_file() {
+                *budget -= 1;
+                custom_map.insert(
+                    key,
+                    MenuAppEntry {
+                        name,
+                        path: target.to_string_lossy().into_owned(),
+                        is_preference: false,
+                        is_folder: false,
+                        children: Vec::new(),
+                    },
+                );
+            }
+        }
+        let mut custom: Vec<MenuAppEntry> = custom_map.into_values().collect();
+        custom.sort_by(|a, b| {
+            b.is_folder
+                .cmp(&a.is_folder)
+                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+        });
+        extras.extend(custom);
+    }
+    extras
+}
+
+/// Scans standard Haiku Deskbar parity folders (`Desktop applets`, `Demos`) and
+/// custom user entries placed directly in `~/config/settings/deskbar/menu/`.
+pub fn scan_haiku_menu_extras(
+    applet_dirs: &[PathBuf],
+    demo_dirs: &[PathBuf],
+    user_menu_root: &std::path::Path,
+) -> Vec<MenuAppEntry> {
+    let mut visited = HashSet::new();
+    let mut budget = MAX_MENU_ENTRIES;
+    let mut inspect_budget = MAX_INSPECTED_ENTRIES;
+    scan_haiku_menu_extras_with_state(
+        applet_dirs,
+        demo_dirs,
+        user_menu_root,
+        &mut visited,
+        &mut budget,
+        &mut inspect_budget,
+    )
+}
+
 pub fn load_system_applications() -> Vec<MenuAppEntry> {
     let home = renku_kit::user_home_dir("/boot/home");
     let menu_dirs = vec![
@@ -415,7 +689,55 @@ pub fn load_system_applications() -> Vec<MenuAppEntry> {
         PathBuf::from("/boot/system/apps"),
         home.join("config/apps"),
     ];
-    scan_menu_tree(&menu_dirs, &fallback_dirs, false)
+    let mut visited = HashSet::new();
+    let mut budget = MAX_MENU_ENTRIES;
+    let mut inspect_budget = MAX_INSPECTED_ENTRIES;
+    let mut entries = scan_menu_tree_with_state(
+        &menu_dirs,
+        &fallback_dirs,
+        false,
+        0,
+        &mut visited,
+        &mut budget,
+        &mut inspect_budget,
+    );
+
+    let applet_dirs = vec![
+        PathBuf::from("/boot/system/data/deskbar/menu/Desktop applets"),
+        home.join("config/data/deskbar/menu/Desktop applets"),
+        home.join("config/non-packaged/data/deskbar/menu/Desktop applets"),
+        home.join("config/settings/deskbar/menu/Desktop applets"),
+    ];
+    let demo_dirs = vec![
+        PathBuf::from("/boot/system/data/deskbar/menu/Demos"),
+        home.join("config/data/deskbar/menu/Demos"),
+        home.join("config/non-packaged/data/deskbar/menu/Demos"),
+        home.join("config/settings/deskbar/menu/Demos"),
+    ];
+    let extras = scan_haiku_menu_extras_with_state(
+        &applet_dirs,
+        &demo_dirs,
+        &home.join("config/settings/deskbar/menu"),
+        &mut visited,
+        &mut budget,
+        &mut inspect_budget,
+    );
+    let mut seen: HashSet<String> = entries
+        .iter()
+        .map(|e| e.name.to_ascii_lowercase())
+        .collect();
+    for extra in extras {
+        if seen.insert(extra.name.to_ascii_lowercase()) {
+            entries.push(extra);
+        }
+    }
+    // Keep folders cleanly grouped before individual apps
+    entries.sort_by(|a, b| {
+        b.is_folder
+            .cmp(&a.is_folder)
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+    });
+    entries
 }
 
 pub fn load_system_preferences() -> Vec<MenuAppEntry> {
@@ -672,6 +994,103 @@ mod tests {
             let b = entries.iter().find(|e| e.name == "BranchB").unwrap();
             assert_eq!(a.children.len() + b.children.len(), 1, "DAG shared dir must not be scanned twice");
         }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn filter_menu_entries_ranks_prefix_ahead_of_substring_and_deduplicates() {
+        let apps = vec![
+            MenuAppEntry {
+                name: "Linux".into(),
+                path: "/menu/Linux".into(),
+                is_preference: false,
+                is_folder: true,
+                children: vec![MenuAppEntry {
+                    name: "Google Chrome".into(),
+                    path: "/apps/chrome".into(),
+                    is_preference: false,
+                    is_folder: false,
+                    children: vec![],
+                }],
+            },
+            MenuAppEntry {
+                name: "Terminal".into(),
+                path: "/boot/system/apps/Terminal".into(),
+                is_preference: false,
+                is_folder: false,
+                children: vec![],
+            },
+        ];
+        let prefs = vec![MenuAppEntry {
+            name: "Time".into(),
+            path: "/boot/system/preferences/Time".into(),
+            is_preference: true,
+            is_folder: false,
+            children: vec![],
+        }];
+        let recent = vec![
+            RecentItem {
+                name: "Terminal".into(),
+                path: "/boot/system/apps/Terminal".into(),
+                category: RecentCategory::Application,
+            },
+            RecentItem {
+                name: "MyTermNotes.txt".into(),
+                path: "/boot/home/MyTermNotes.txt".into(),
+                category: RecentCategory::Document,
+            },
+        ];
+
+        let hits = filter_menu_entries(&apps, &prefs, &recent, "term", 10);
+        let names: Vec<&str> = hits.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["Terminal", "MyTermNotes.txt"]);
+
+        let chrome = filter_menu_entries(&apps, &prefs, &recent, "chr", 10);
+        assert_eq!(chrome.len(), 1);
+        assert_eq!(chrome[0].name, "Google Chrome");
+    }
+
+    #[test]
+    fn scan_haiku_menu_extras_loads_applets_demos_and_custom_user_entries_only() {
+        let root = std::env::temp_dir().join(format!(
+            "renku_deskbar_menu_extras_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let applets = root.join("applets");
+        let demos = root.join("demos");
+        let user_root = root.join("user_menu");
+        fs::create_dir_all(&applets).unwrap();
+        fs::create_dir_all(&demos).unwrap();
+        fs::create_dir_all(user_root.join("Applications")).unwrap();
+        fs::create_dir_all(user_root.join("Work")).unwrap();
+        fs::write(applets.join("ProcessController"), b"").unwrap();
+        fs::write(demos.join("GLTeapot"), b"").unwrap();
+        fs::write(user_root.join("MyShortcut"), b"").unwrap();
+        fs::write(user_root.join("Work/Notes"), b"").unwrap();
+
+        let extras = scan_haiku_menu_extras(&[applets], &[demos], &user_root);
+        let names: Vec<&str> = extras.iter().map(|e| e.name.as_str()).collect();
+        assert!(names.contains(&"Desktop applets"));
+        assert!(names.contains(&"Demos"));
+        assert!(names.contains(&"Work"));
+        assert!(names.contains(&"MyShortcut"));
+        assert!(!names.contains(&"Applications"));
+
+        // SEC-M4: leading BiDi chars before '.' or reserved category names must be rejected
+        fs::write(user_root.join("\u{202E}.secret"), b"").unwrap();
+        fs::write(user_root.join("\u{200E}Applications"), b"").unwrap();
+        // SEC-H1: self-referential symlink loop inside user_menu_root must not re-traverse
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&user_root, user_root.join("LoopBack")).unwrap();
+        }
+        let extras2 = scan_haiku_menu_extras(&[], &[], &user_root);
+        let names2: Vec<&str> = extras2.iter().map(|e| e.name.as_str()).collect();
+        assert!(!names2.contains(&".secret"));
+        assert!(!names2.contains(&"Applications"));
+        assert!(!names2.contains(&"LoopBack"));
 
         let _ = fs::remove_dir_all(&root);
     }

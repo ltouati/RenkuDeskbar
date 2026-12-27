@@ -201,6 +201,131 @@ impl HoverPreviewController {
     }
 }
 
+/// Maximum windows retained per app for paged preview popovers.
+pub const MAX_PREVIEW_WINDOWS_TOTAL: usize = 24;
+/// Duration of the subtle popover fade + slide-in animation (seconds).
+pub const POPOVER_OPEN_ANIM_SECS: f32 = 0.12;
+pub const POPOVER_OPEN_SLIDE_PX: f32 = 6.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PopoverOpenPose {
+    pub opacity: f32,
+    pub offset_x: f32,
+    pub offset_y: f32,
+    pub finished: bool,
+}
+
+/// Evaluates an ease-out cubic open animation for floating Deskbar popovers
+/// (subtle fade `0 -> 1` and `6px` directional slide away from the Deskbar edge).
+pub fn eval_popover_open_anim(elapsed_secs: f32, pos: DeskbarPosition) -> PopoverOpenPose {
+    if !elapsed_secs.is_finite() || elapsed_secs >= POPOVER_OPEN_ANIM_SECS {
+        return PopoverOpenPose {
+            opacity: 1.0,
+            offset_x: 0.0,
+            offset_y: 0.0,
+            finished: true,
+        };
+    }
+    let u = (elapsed_secs.max(0.0) / POPOVER_OPEN_ANIM_SECS).clamp(0.0, 1.0);
+    let inv = 1.0 - u;
+    let eased = 1.0 - inv * inv * inv;
+    let shift = POPOVER_OPEN_SLIDE_PX * (1.0 - eased);
+    let (ox, oy) = match pos {
+        DeskbarPosition::Bottom => (0.0, shift),
+        DeskbarPosition::Top => (0.0, -shift),
+        DeskbarPosition::LeftTop | DeskbarPosition::LeftBottom => (-shift, 0.0),
+        DeskbarPosition::RightTop | DeskbarPosition::RightBottom => (shift, 0.0),
+    };
+    PopoverOpenPose {
+        opacity: (0.15 + 0.85 * eased).clamp(0.0, 1.0),
+        offset_x: ox,
+        offset_y: oy,
+        finished: false,
+    }
+}
+
+/// Returns total number of pages of up to `MAX_PREVIEW_CARDS` windows.
+pub fn preview_page_count(total_windows: usize) -> usize {
+    total_windows.max(1).div_ceil(MAX_PREVIEW_CARDS)
+}
+
+/// Returns the clamped index range of windows rendered on `page`.
+pub fn preview_page_slice(total_windows: usize, page: usize) -> std::ops::Range<usize> {
+    if total_windows == 0 {
+        return 0..0;
+    }
+    let pages = preview_page_count(total_windows);
+    let clamped = page.min(pages.saturating_sub(1));
+    let start = clamped * MAX_PREVIEW_CARDS;
+    let end = (start + MAX_PREVIEW_CARDS).min(total_windows);
+    start..end
+}
+
+/// Computes compact pill tooltip size for non-running pinned app icons.
+pub fn compute_tooltip_popover_size(app_name: &str) -> (f32, f32) {
+    let chars = app_name.trim().chars().count().clamp(4, 28) as f32;
+    let w = (chars * 7.6 + 24.0).clamp(84.0, 232.0);
+    (w, 32.0)
+}
+
+/// Formats a compact workspace badge (`"WS 2"`) when a window lives on a
+/// different workspace than `current_ws` (0-indexed) and `workspace_count > 1`.
+/// Returns `None` for windows on the current workspace or pinned to all workspaces.
+pub fn window_workspace_badge(
+    workspaces_mask: u32,
+    current_ws: i32,
+    workspace_count: i32,
+) -> Option<String> {
+    if workspace_count <= 1 || workspaces_mask == 0 || workspaces_mask == u32::MAX {
+        return None;
+    }
+    if (0..32).contains(&current_ws) {
+        let cur_bit = 1u32 << (current_ws as u32);
+        if (workspaces_mask & cur_bit) != 0 {
+            return None;
+        }
+    }
+    let limit = (workspace_count as u32).min(32);
+    for ws in 0..limit {
+        if (workspaces_mask & (1u32 << ws)) != 0 {
+            return Some(format!("WS {}", ws + 1));
+        }
+    }
+    None
+}
+
+/// Action chosen when left-clicking a Deskbar app icon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppClickAction {
+    LaunchNew,
+    FocusWindow { token: i32, workspaces: u32 },
+    MinimizeWindow { token: i32 },
+    ToggleWindowPicker,
+}
+
+/// Smart click decision:
+/// - 0 windows -> launch app
+/// - 1 window -> minimize if already active & visible, otherwise focus
+/// - 2+ windows -> toggle locked live window preview picker
+pub fn decide_app_click_action(windows: &[crate::bridge::TeamWindowInfo]) -> AppClickAction {
+    match windows {
+        [] => AppClickAction::LaunchNew,
+        [single] => {
+            if single.is_active && !single.is_minimized {
+                AppClickAction::MinimizeWindow {
+                    token: single.token,
+                }
+            } else {
+                AppClickAction::FocusWindow {
+                    token: single.token,
+                    workspaces: single.workspaces,
+                }
+            }
+        }
+        _ => AppClickAction::ToggleWindowPicker,
+    }
+}
+
 /// Computes the exact pixel `(width, height)` of the Concept C Roll-Over Window
 /// Preview Popover for `window_count` windows (clamped to `1..=MAX_PREVIEW_CARDS`
 /// cards across, or a compact single-row action strip when `window_count == 0`).
@@ -597,5 +722,59 @@ mod tests {
         ctrl.on_icon_leave_for("StyledEdit", "/boot/system/apps/StyledEdit");
         assert_eq!(ctrl.tick(Duration::from_millis(200)), HoverTransition::Close);
         assert!(!ctrl.is_open());
+    }
+
+    #[test]
+    fn preview_paging_workspace_badge_smart_click_and_open_anim_behave_cleanly() {
+        assert_eq!(preview_page_count(0), 1);
+        assert_eq!(preview_page_count(4), 1);
+        assert_eq!(preview_page_count(5), 2);
+        assert_eq!(preview_page_slice(6, 0), 0..4);
+        assert_eq!(preview_page_slice(6, 1), 4..6);
+        assert_eq!(preview_page_slice(6, 9), 4..6);
+
+        assert_eq!(window_workspace_badge(0b0010, 0, 4), Some("WS 2".to_string()));
+        assert_eq!(window_workspace_badge(0b0001, 0, 4), None);
+        assert_eq!(window_workspace_badge(0b0010, 0, 1), None);
+        assert_eq!(window_workspace_badge(u32::MAX, 0, 4), None);
+
+        let (tw, th) = compute_tooltip_popover_size("Terminal");
+        assert!(tw >= 84.0 && th == 32.0);
+
+        let p0 = eval_popover_open_anim(0.0, DeskbarPosition::Bottom);
+        assert!(!p0.finished && p0.offset_y > 0.0 && p0.opacity < 0.5);
+        let p_end = eval_popover_open_anim(POPOVER_OPEN_ANIM_SECS, DeskbarPosition::Bottom);
+        assert!(p_end.finished && p_end.offset_y == 0.0 && p_end.opacity == 1.0);
+
+        let active_win = crate::bridge::TeamWindowInfo {
+            token: 11,
+            team: 100,
+            workspaces: 1,
+            is_minimized: false,
+            is_active: true,
+            frame_w: 800.0,
+            frame_h: 600.0,
+            title: "Terminal".into(),
+        };
+        let mut inactive_win = active_win.clone();
+        inactive_win.token = 12;
+        inactive_win.is_active = false;
+
+        assert_eq!(decide_app_click_action(&[]), AppClickAction::LaunchNew);
+        assert_eq!(
+            decide_app_click_action(std::slice::from_ref(&active_win)),
+            AppClickAction::MinimizeWindow { token: 11 }
+        );
+        assert_eq!(
+            decide_app_click_action(std::slice::from_ref(&inactive_win)),
+            AppClickAction::FocusWindow {
+                token: 12,
+                workspaces: 1
+            }
+        );
+        assert_eq!(
+            decide_app_click_action(&[active_win, inactive_win]),
+            AppClickAction::ToggleWindowPicker
+        );
     }
 }

@@ -77,3 +77,16 @@ Switching to RenkuDeskbar…	RenkuDeskbar		Cambiando a RenkuDeskbar…
 Could not launch RenkuDeskbar.	RenkuDeskbar		No se pudo iniciar RenkuDeskbar.
 Could not save settings.	RenkuDeskbar		No se pudieron guardar las preferencias.
 Could not update boot setting.	RenkuDeskbar		No se pudo actualizar la opción de inicio.
+Recent	RenkuDeskbar		Recientes
+Compact	RenkuDeskbar		Compacta
+Standard	RenkuDeskbar		Estándar
+Large	RenkuDeskbar		Grande
+Bar Size	RenkuDeskbar		Tamaño de la barra
+Auto-hide Deskbar	RenkuDeskbar		Ocultar Deskbar automáticamente
+Auto-raise on screen edge	RenkuDeskbar		Mostrar al tocar el borde
+Raises Deskbar when pointer touches its edge while Always on top is off.	RenkuDeskbar		Muestra la barra al tocar el borde de la pantalla cuando «Siempre visible» está desactivado.
+About RenkuOS	RenkuDeskbar		Acerca de RenkuOS
+Time Preferences…	RenkuDeskbar		Preferencias de hora…
+Minimized	RenkuDeskbar		Minimizada
+No matches	RenkuDeskbar		Sin coincidencias
+No recent items	RenkuDeskbar		Sin elementos recientes

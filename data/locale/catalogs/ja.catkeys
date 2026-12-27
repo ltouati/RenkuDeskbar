@@ -77,3 +77,16 @@ Switching to RenkuDeskbar…	RenkuDeskbar		RenkuDeskbar に切り替えていま
 Could not launch RenkuDeskbar.	RenkuDeskbar		RenkuDeskbar を起動できませんでした。
 Could not save settings.	RenkuDeskbar		設定を保存できませんでした。
 Could not update boot setting.	RenkuDeskbar		起動設定を更新できませんでした。
+Recent	RenkuDeskbar		最近使った項目
+Compact	RenkuDeskbar		コンパクト
+Standard	RenkuDeskbar		標準
+Large	RenkuDeskbar		大
+Bar Size	RenkuDeskbar		バーのサイズ
+Auto-hide Deskbar	RenkuDeskbar		Deskbar を自動的に隠す
+Auto-raise on screen edge	RenkuDeskbar		画面端で手前に表示
+Raises Deskbar when pointer touches its edge while Always on top is off.	RenkuDeskbar		「常に手前に表示」がオフのとき、画面端に触れると Deskbar を手前に表示します。
+About RenkuOS	RenkuDeskbar		RenkuOS について
+Time Preferences…	RenkuDeskbar		時刻設定…
+Minimized	RenkuDeskbar		最小化
+No matches	RenkuDeskbar		一致する項目がありません
+No recent items	RenkuDeskbar		最近の項目はありません

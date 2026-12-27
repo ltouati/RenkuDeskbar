@@ -38,7 +38,7 @@ RESATTR_TOOL="${RESATTR_TOOL:-$TOOLS_DIR/resattr/resattr}"
 SETTYPE_TOOL="${SETTYPE_TOOL:-$TOOLS_DIR/settype}"
 
 if [[ -d "$HAIKU_BUILD/objects/linux/lib" ]]; then
-  export LD_LIBRARY_PATH="$HAIKU_BUILD/objects/linux/lib:${LD_LIBRARY_PATH:-}"
+  export LD_LIBRARY_PATH="$HAIKU_BUILD/objects/linux/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 fi
 
 for BIN in "$DB_BIN" "$PREFS_BIN"; do
@@ -47,7 +47,7 @@ for BIN in "$DB_BIN" "$PREFS_BIN"; do
     echo "  cargo build -Z build-std=std,panic_unwind --release --target x86_64-unknown-haiku" >&2
     exit 1
   fi
-  if command -v readelf >/dev/null 2>&1 && readelf -rW "$BIN" | grep -q "R_X86_64_TPOFF"; then
+  if command -v readelf >/dev/null 2>&1 && grep -q "R_X86_64_TPOFF" < <(readelf -rW "$BIN"); then
     echo "Error: $BIN contains R_X86_64_TPOFF relocations unsupported by Haiku runtime_loader" >&2
     exit 1
   fi
@@ -70,31 +70,43 @@ chmod 0755 "$STAGE_DIR/apps/RenkuDeskbar"
 cp "$PREFS_BIN" "$STAGE_DIR/preferences/RenkuDeskbar"
 chmod 0755 "$STAGE_DIR/preferences/RenkuDeskbar"
 
-if [[ -x "$RC_TOOL" && -x "$XRES_TOOL" ]]; then
-  RSRC_TMP="$STAGE_DIR/RenkuDeskbar.rsrc"
-  "$RC_TOOL" -o "$RSRC_TMP" "$ROOT_DIR/packaging/RenkuDeskbar.rdef"
-  "$XRES_TOOL" -o "$STAGE_DIR/apps/RenkuDeskbar" "$RSRC_TMP"
-  if [[ -x "$RESATTR_TOOL" ]]; then
-    "$RESATTR_TOOL" -O -o "$STAGE_DIR/apps/RenkuDeskbar" "$RSRC_TMP"
-  fi
-  if [[ -x "$SETTYPE_TOOL" ]]; then
-    "$SETTYPE_TOOL" -t application/x-vnd.Be-elfexecutable "$STAGE_DIR/apps/RenkuDeskbar"
-  fi
-  rm -f "$RSRC_TMP"
-
-  PREFS_RSRC_TMP="$STAGE_DIR/RenkuDeskbarPrefs.rsrc"
-  "$RC_TOOL" -o "$PREFS_RSRC_TMP" "$ROOT_DIR/packaging/RenkuDeskbarPrefs.rdef"
-  "$XRES_TOOL" -o "$STAGE_DIR/preferences/RenkuDeskbar" "$PREFS_RSRC_TMP"
-  if [[ -x "$RESATTR_TOOL" ]]; then
-    "$RESATTR_TOOL" -O -o "$STAGE_DIR/preferences/RenkuDeskbar" "$PREFS_RSRC_TMP"
-  fi
-  if [[ -x "$SETTYPE_TOOL" ]]; then
-    "$SETTYPE_TOOL" -t application/x-vnd.Be-elfexecutable "$STAGE_DIR/preferences/RenkuDeskbar"
-  fi
-  rm -f "$PREFS_RSRC_TMP"
-else
-  echo "[INFO] Host rc/xres tools unavailable; packaging ELF binaries without host-compiled .rsrc"
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "Error: python3 is required to embed/verify Haiku ELF resources." >&2
+  exit 1
 fi
+
+embed_rdef() {
+  local target_bin="$1"
+  local rdef_file="$2"
+  local expected_sig="$3"
+  local backend=""
+  if [[ -x "$RC_TOOL" && -x "$XRES_TOOL" ]]; then
+    local rsrc_tmp
+    rsrc_tmp="$(mktemp "$STAGE_DIR/.rsrc.XXXXXX")"
+    "$RC_TOOL" -o "$rsrc_tmp" "$rdef_file"
+    "$XRES_TOOL" -o "$target_bin" "$rsrc_tmp"
+    if [[ -x "$RESATTR_TOOL" ]]; then
+      "$RESATTR_TOOL" -O -o "$target_bin" "$rsrc_tmp"
+    fi
+    if [[ -x "$SETTYPE_TOOL" ]]; then
+      "$SETTYPE_TOOL" -t application/x-vnd.Be-elfexecutable "$target_bin"
+    fi
+    rm -f "$rsrc_tmp"
+    backend="rc+xres"
+  else
+    python3 "$ROOT_DIR/scripts/embed-rdef.py" "$target_bin" "$rdef_file"
+    backend="embed-rdef.py"
+  fi
+  python3 "$ROOT_DIR/scripts/embed-rdef.py" --verify "$target_bin" "$expected_sig" "$rdef_file"
+  echo "[OK] Embedded & verified $(basename "$target_bin") resources via ${backend} (${expected_sig})"
+}
+
+embed_rdef "$STAGE_DIR/apps/RenkuDeskbar" \
+  "$ROOT_DIR/packaging/RenkuDeskbar.rdef" \
+  "application/x-vnd.RenkuOS-Deskbar"
+embed_rdef "$STAGE_DIR/preferences/RenkuDeskbar" \
+  "$ROOT_DIR/packaging/RenkuDeskbarPrefs.rdef" \
+  "application/x-vnd.RenkuOS-DeskbarPrefs"
 
 ln -sf "../apps/RenkuDeskbar" "$STAGE_DIR/bin/renku-deskbar"
 ln -sf "../preferences/RenkuDeskbar" "$STAGE_DIR/bin/renku-deskbar-prefs"

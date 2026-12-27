@@ -33,6 +33,7 @@ use gpui::{
 };
 use gpui_renku::RenkuPlatform;
 use renku_deskbar::bridge::{self, TrayStatus};
+use renku_deskbar::edge_visibility::EdgeVisibilityController;
 use renku_deskbar::i18n::Catalog;
 use renku_deskbar::instance::{
     AcquireError, acquire_instance, pid_file_path, validate_lock_path,
@@ -41,7 +42,7 @@ use renku_deskbar::live_preview::LivePreviewWorker;
 use renku_deskbar::menu::{MenuFolderNav, MenuSection};
 use renku_deskbar::pinned::{PinnedStore, merge_pinned_and_running};
 use renku_deskbar::position::{
-    DeskbarPosition, DeskbarSettings, ScreenRect, compute_bar_rect_with_tray_height,
+    DeskbarPosition, DeskbarSettings, ScreenRect, compute_bar_rect_with_density,
 };
 use renku_deskbar::preview::{
     HoverPreviewController, PREVIEW_CAPTURE_H, PREVIEW_CAPTURE_W, PreviewAnchor,
@@ -160,9 +161,11 @@ fn main() -> ExitCode {
         bridge::refresh_local_clock(&mut tray);
         let live_teams = bridge::list_running_teams();
         let (pinned_slots, running_apps) = merge_pinned_and_running(&pinned_store, &live_teams);
-        let bar_rect = compute_bar_rect_with_tray_height(
+        let (workspace_current, workspace_count) = bridge::query_workspaces();
+        let bar_rect = compute_bar_rect_with_density(
             screen.bounds,
             settings.position,
+            settings.density,
             settings.expanded,
             pinned_slots.len(),
             running_apps.len(),
@@ -174,7 +177,13 @@ fn main() -> ExitCode {
         };
 
         bridge::start_watcher();
-        bridge::install_deskbar_ipc(settings.position, settings.expanded, settings.always_on_top);
+        bridge::install_deskbar_ipc(
+            settings.position,
+            settings.expanded,
+            settings.always_on_top,
+            settings.auto_raise,
+            settings.auto_hide,
+        );
 
         let bar_flags = deskbar_bar_flags(settings.always_on_top);
         let pop_flags = deskbar_popover_flags();
@@ -191,10 +200,16 @@ fn main() -> ExitCode {
             pinned_slots,
             running_apps,
             screen,
+            base_bar_rect: bar_rect,
             bar_rect,
+            edge_ctrl: EdgeVisibilityController::new(),
             popover_rect: None,
+            popover_opened_at: Instant::now(),
+            popover_focusable: false,
             last_mouse_buttons: 0,
             tray,
+            workspace_current,
+            workspace_count,
             replicants: ReplicantTrayMetrics::default(),
             last_tray_config: None,
             force_dark,
@@ -211,12 +226,19 @@ fn main() -> ExitCode {
             stale_preview_images: Vec::new(),
             menu_apps: Vec::new(),
             menu_prefs: Vec::new(),
+            menu_recent: Vec::new(),
+            menu_search: String::new(),
+            menu_selected_idx: 0,
+            menu_keyboard_active: false,
             menu_nav: MenuFolderNav::default(),
             menu_slide: None,
             hover_ctrl: HoverPreviewController::new(),
             manual_preview_lock: false,
             popover: PopoverMode::Hidden,
             pin_drag: None,
+            vert_running_scroll: 0,
+            overflow_scroll: 0,
+            drop_targets: Vec::new(),
             last_tick: Instant::now(),
             last_clock_refresh: Instant::now(),
             last_apps_refresh: Instant::now(),
@@ -338,17 +360,23 @@ fn main() -> ExitCode {
                     },
                 )
             });
-            if let Err(err) = pop_task.await {
-                eprintln!("[RenkuDeskbar] failed to open Deskbar popover window: {err}");
-                cx.update(|cx| cx.quit());
-                return;
-            }
+            let pop_handle = match pop_task.await {
+                Ok(h) => h,
+                Err(err) => {
+                    eprintln!("[RenkuDeskbar] failed to open Deskbar popover window: {err}");
+                    cx.update(|cx| cx.quit());
+                    return;
+                }
+            };
+            platform_for_run.set_window_title(pop_handle.into(), "DeskbarPopover");
+            let _ = bridge::init_popover_handle();
 
             // Optional deterministic audit/preview startup hooks (`--open-preview` / `--open-menu`)
             cx.update(|cx| {
                 if let Some(target_name) = open_preview_app {
                     model.update(cx, |st, cx| {
                         let target_lower = target_name.to_ascii_lowercase();
+                        let dm = st.settings.density.metrics();
                         let mut found_anchor: Option<PreviewAnchor> = None;
                         for (idx, slot) in st.pinned_slots.iter().enumerate() {
                             if slot.running
@@ -360,13 +388,18 @@ fn main() -> ExitCode {
                                         .contains(&target_lower))
                             {
                                 let anchor_local = if st.settings.position.is_horizontal() {
-                                    ScreenRect::new(199.0 + (idx as f32) * 42.0, 3.0, 38.0, 38.0)
+                                    ScreenRect::new(
+                                        199.0 + (idx as f32) * (dm.pin_tile_w + 4.0),
+                                        3.0,
+                                        dm.pin_tile_w,
+                                        dm.pin_tile_h,
+                                    )
                                 } else {
                                     ScreenRect::new(
                                         8.0,
-                                        108.0 + ((idx / 4) as f32) * 42.0,
-                                        172.0,
-                                        38.0,
+                                        108.0 + ((idx / 4) as f32) * (dm.pin_tile_h + 6.0),
+                                        dm.vert_w - 16.0,
+                                        dm.pin_tile_h + 2.0,
                                     )
                                 };
                                 found_anchor = Some(PreviewAnchor {
@@ -389,19 +422,19 @@ fn main() -> ExitCode {
                                     let anchor_local = if st.settings.position.is_horizontal() {
                                         ScreenRect::new(
                                             199.0
-                                                + (pin_count as f32) * 42.0
-                                                + 14.0
-                                                + (idx as f32) * 140.0,
+                                                + (pin_count as f32) * (dm.pin_tile_w + 4.0)
+                                                + 13.0
+                                                + (idx as f32) * (dm.pill_max_w + 4.0),
                                             5.0,
-                                            134.0,
-                                            34.0,
+                                            dm.pill_max_w,
+                                            dm.pill_h,
                                         )
                                     } else {
                                         ScreenRect::new(
                                             6.0,
-                                            190.0 + (idx as f32) * 34.0,
-                                            174.0,
-                                            30.0,
+                                            190.0 + (idx as f32) * (dm.pill_h + 3.0),
+                                            dm.vert_w - 12.0,
+                                            dm.pill_h,
                                         )
                                     };
                                     found_anchor = Some(PreviewAnchor {
@@ -563,5 +596,17 @@ mod tests {
         assert_eq!(parse_finite_progress("2.0"), Some(1.0));
         assert_eq!(parse_finite_progress("NaN"), None);
         assert_eq!(parse_finite_progress("inf"), None);
+    }
+
+    #[test]
+    fn palette_pin_badge_meets_wcag_aa_in_light_and_dark() {
+        for dark in [false, true] {
+            let p = crate::types::Palette::for_mode(dark);
+            let ratio = renku_kit::wcag_contrast_ratio(p.pin_badge_fg, p.popover_bg);
+            assert!(
+                ratio >= 4.5,
+                "pin_badge_fg contrast {ratio:.2} < 4.5 (dark={dark})"
+            );
+        }
     }
 }

@@ -19,14 +19,7 @@ const MAX_PINNED_SIG_BYTES: usize = 256;
 const MAX_PINNED_NAME_CHARS: usize = 128;
 
 fn is_bidi_or_control(ch: char) -> bool {
-    ch.is_control()
-        || matches!(
-            ch,
-            '\u{200E}'
-                | '\u{200F}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2066}'..='\u{2069}'
-        )
+    crate::menu::is_unsafe_ui_char(ch)
 }
 
 fn sanitize_pinned_app(app: PinnedApp) -> Option<PinnedApp> {

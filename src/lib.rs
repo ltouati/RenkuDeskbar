@@ -9,6 +9,7 @@
 
 pub mod autostart;
 pub mod bridge;
+pub mod edge_visibility;
 pub mod i18n;
 pub mod icons;
 pub mod instance;

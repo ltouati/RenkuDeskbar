@@ -80,11 +80,11 @@ impl SlideHideWatchdog {
 /// native `"Status"` view aligns flush to the divider without font-metric drift.
 pub fn clock_box_width(show_date: bool, show_seconds: bool) -> f32 {
     if show_seconds {
-        82.0
+        88.0
     } else if show_date {
-        78.0
+        84.0
     } else {
-        54.0
+        56.0
     }
 }
 

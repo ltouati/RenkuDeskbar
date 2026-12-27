@@ -21,7 +21,7 @@ use renku_deskbar::bridge::{self, DeskbarRuntimeStatus, TrayStatus};
 use renku_deskbar::i18n::Catalog;
 use renku_deskbar::icons::{DeskbarIcon, deskbar_icon_image};
 use renku_deskbar::pinned::PinnedStore;
-use renku_deskbar::position::{DeskbarPosition, DeskbarSettings};
+use renku_deskbar::position::{DeskbarDensity, DeskbarPosition, DeskbarSettings};
 use renku_kit::{
     B_DARKEN_2_TINT, ButtonStyle, ControlLookMetrics, HaikuTheme, TabViewState, renku_box,
     renku_button, renku_checkbox, renku_group_frame, renku_separator, renku_tab_view, tint_color,
@@ -31,8 +31,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const PREFS_SIGNATURE: &str = "application/x-vnd.RenkuOS-DeskbarPrefs";
-const MIN_PREFS_WINDOW_WIDTH: f32 = 600.0;
-const MIN_PREFS_WINDOW_HEIGHT: f32 = 510.0;
+const MIN_PREFS_WINDOW_WIDTH: f32 = 620.0;
+const MIN_PREFS_WINDOW_HEIGHT: f32 = 620.0;
 const STATUS_ACTIVE_GREEN: u32 = 0x3FB950;
 const STATUS_CLASSIC_AMBER: u32 = 0xD99B00;
 const STATUS_OFFLINE_GRAY: u32 = 0x8A94A6;
@@ -86,6 +86,14 @@ fn position_group_height(m: &ControlLookMetrics) -> f32 {
     (24.0 + m.plain_font * 1.45 + 10.0 + 2.0 * position_card_height(m) + 8.0 + 10.0).ceil()
 }
 
+fn density_card_height(m: &ControlLookMetrics) -> f32 {
+    (m.plain_font + 22.0).ceil()
+}
+
+fn density_group_height(m: &ControlLookMetrics) -> f32 {
+    (24.0 + m.plain_font * 1.45 + 10.0 + density_card_height(m) + 10.0).ceil()
+}
+
 fn clock_group_height(m: &ControlLookMetrics) -> f32 {
     (24.0 + m.plain_font * 1.45 + 10.0 + 2.0 * (m.plain_font + 14.0) + 18.0).ceil()
 }
@@ -102,14 +110,15 @@ fn required_window_height(m: &ControlLookMetrics, has_feedback: bool) -> f32 {
         0.0
     };
     let pos_group_h = position_group_height(m);
+    let dens_group_h = density_group_height(m);
     let behavior_group_h = (24.0
         + m.plain_font * 1.45
-        + 3.0 * (m.plain_font + 14.0)
-        + m.sub_font * 1.6
+        + 5.0 * (m.plain_font + 14.0)
+        + 2.0 * (m.sub_font * 1.6)
         + m.button_height
-        + 58.0)
+        + 76.0)
         .ceil();
-    let layout_tab_h = pos_group_h + 12.0 + behavior_group_h;
+    let layout_tab_h = pos_group_h + 10.0 + dens_group_h + 10.0 + behavior_group_h;
 
     let clock_group_h = clock_group_height(m);
     let startup_group_h = (24.0
@@ -178,6 +187,47 @@ fn position_card_colors(theme: &HaikuTheme, selected: bool) -> PositionCardColor
     }
 }
 
+fn subtext_color(theme: &HaikuTheme) -> u32 {
+    if theme.is_dark() {
+        // Darken light panel_text slightly so secondary text stays subordinate
+        // while preserving >= 4.5:1 WCAG AA contrast on dark panel_bg.
+        tint_color(theme.panel_text, 1.28)
+    } else {
+        tint_color(theme.panel_text, 0.72)
+    }
+}
+
+fn density_badge_color(theme: &HaikuTheme, colors: PositionCardColors, selected: bool) -> u32 {
+    if theme.is_dark() {
+        if selected {
+            0xD6E4F5
+        } else {
+            tint_color(colors.fg, 1.24)
+        }
+    } else {
+        tint_color(colors.fg, 0.72)
+    }
+}
+
+fn feedback_banner_colors(theme: &HaikuTheme, is_error: bool) -> (u32, u32, u32) {
+    if is_error {
+        if theme.is_dark() {
+            (ERROR_BG_DARK, ERROR_BORDER_RED, 0xFFD6D6)
+        } else {
+            (ERROR_BG_LIGHT, ERROR_BORDER_RED, ERROR_TEXT_LIGHT)
+        }
+    } else if theme.is_dark() {
+        (theme.control_bg, theme.control_highlight, theme.control_text)
+    } else {
+        // Use panel_text in light mode so success banners exceed WCAG AA (>= 4.5:1)
+        // under every AccentPreset including Amber (M-6).
+        (
+            tint_color(theme.control_highlight, 0.14),
+            theme.control_highlight,
+            theme.panel_text,
+        )
+    }
+}
 /// Persists `next` to `path` atomically and commits it to `current` ONLY when
 /// the save succeeds, preventing silent in-memory/on-disk divergence.
 fn commit_settings_change(
@@ -425,9 +475,67 @@ impl DeskbarPrefsView {
             )
     }
 
+    fn render_density_card(
+        &self,
+        density: DeskbarDensity,
+        idx: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let m = self.theme.metrics();
+        let selected = self.settings.density == density;
+        let colors = position_card_colors(&self.theme, selected);
+        let label = self.catalog.tr(density.label_key()).to_string();
+        let px_badge = format!("{} px", density.metrics().bar_h as u32);
+        let badge_fg = density_badge_color(&self.theme, colors, selected);
+
+        div()
+            .id(("prefs-density-card", idx))
+            .cursor_pointer()
+            .flex_1()
+            .h(px(density_card_height(&m)))
+            .px(px(10.0))
+            .rounded(px(3.0))
+            .bg(rgb(colors.bg))
+            .border_1()
+            .border_color(rgb(colors.border))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _ev, _win, cx| {
+                    let mut next = this.settings.clone();
+                    next.density = density;
+                    this.apply_settings(next, "Settings saved.");
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .text_size(px(m.plain_font))
+                    .font_weight(if selected {
+                        FontWeight::BOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(rgb(colors.fg))
+                    .whitespace_nowrap()
+                    .child(SharedString::from(label)),
+            )
+            .child(
+                div()
+                    .text_size(px(m.sub_font))
+                    .text_color(rgb(badge_fg))
+                    .whitespace_nowrap()
+                    .child(SharedString::from(px_badge)),
+            )
+    }
+
     fn render_layout_tab(&self, cx: &mut Context<Self>) -> gpui::Div {
         let m = self.theme.metrics();
-        let subtext_col = tint_color(self.theme.panel_text, 0.72);
+        let subtext_col = subtext_color(&self.theme);
 
         let mut grid = div().w_full().flex().flex_col().gap(px(8.0));
         for row in POSITION_GRID_ROWS {
@@ -456,7 +564,12 @@ impl DeskbarPrefsView {
                 .child(grid),
         );
 
-        let behavior_box = renku_group_frame(
+        let mut density_row = div().w_full().flex().flex_row().gap(px(8.0));
+        for (idx, density) in DeskbarDensity::ALL.into_iter().enumerate() {
+            density_row = density_row.child(self.render_density_card(density, idx, cx));
+        }
+
+        let density_box = renku_group_frame(
             &self.theme,
             div()
                 .w_full()
@@ -464,6 +577,24 @@ impl DeskbarPrefsView {
                 .flex()
                 .flex_col()
                 .gap(px(10.0))
+                .child(
+                    div()
+                        .font_weight(FontWeight::BOLD)
+                        .text_size(px(m.plain_font))
+                        .text_color(rgb(self.theme.panel_text))
+                        .child(self.catalog.tr("Bar Size").to_string()),
+                )
+                .child(density_row),
+        );
+
+        let behavior_box = renku_group_frame(
+            &self.theme,
+            div()
+                .w_full()
+                .p(px(12.0))
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
                 .child(
                     div()
                         .font_weight(FontWeight::BOLD)
@@ -484,6 +615,45 @@ impl DeskbarPrefsView {
                 ))
                 .child(renku_checkbox(
                     &self.theme,
+                    self.catalog.tr("Auto-hide Deskbar"),
+                    self.settings.auto_hide,
+                    cx.listener(|this, _ev, _win, cx| {
+                        let mut next = this.settings.clone();
+                        next.auto_hide = !next.auto_hide;
+                        this.apply_settings(next, "Settings saved.");
+                        cx.notify();
+                    }),
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(renku_checkbox(
+                            &self.theme,
+                            self.catalog.tr("Auto-raise on screen edge"),
+                            self.settings.auto_raise,
+                            cx.listener(|this, _ev, _win, cx| {
+                                let mut next = this.settings.clone();
+                                next.auto_raise = !next.auto_raise;
+                                this.apply_settings(next, "Settings saved.");
+                                cx.notify();
+                            }),
+                        ))
+                        .child(
+                            div()
+                                .pl(px(24.0))
+                                .text_size(px(m.sub_font))
+                                .text_color(rgb(subtext_col))
+                                .child(
+                                    self.catalog
+                                        .tr("Raises Deskbar when pointer touches its edge while Always on top is off.")
+                                        .to_string(),
+                                ),
+                        ),
+                )
+                .child(renku_checkbox(
+                    &self.theme,
                     self.catalog.tr("Show live window previews on hover"),
                     self.settings.show_window_previews,
                     cx.listener(|this, _ev, _win, cx| {
@@ -497,7 +667,7 @@ impl DeskbarPrefsView {
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(3.0))
+                        .gap(px(2.0))
                         .child(renku_checkbox(
                             &self.theme,
                             self.catalog.tr("Expand vertical rail"),
@@ -569,18 +739,20 @@ impl DeskbarPrefsView {
         );
 
         let pos_box_h = position_group_height(&m);
+        let dens_box_h = density_group_height(&m);
         div()
             .size_full()
             .flex()
             .flex_col()
-            .gap(px(12.0))
+            .gap(px(10.0))
             .child(div().w_full().h(px(pos_box_h)).flex_shrink_0().child(position_box))
+            .child(div().w_full().h(px(dens_box_h)).flex_shrink_0().child(density_box))
             .child(div().w_full().flex_1().child(behavior_box))
     }
 
     fn render_clock_and_startup_tab(&self, cx: &mut Context<Self>) -> gpui::Div {
         let m = self.theme.metrics();
-        let subtext_col = tint_color(self.theme.panel_text, 0.72);
+        let subtext_col = subtext_color(&self.theme);
         let time_preview = format_clock_preview(&self.sample_tray, self.settings.show_seconds);
         let date_preview = self.catalog.format_short_date(
             self.sample_tray.weekday_sun0,
@@ -830,25 +1002,8 @@ impl Render for DeskbarPrefsView {
             .child(tab_view);
 
         if let Some(feedback) = &self.status_feedback {
-            let (banner_bg, banner_border, banner_fg) = if feedback.is_error {
-                if self.theme.is_dark() {
-                    (ERROR_BG_DARK, ERROR_BORDER_RED, 0xFFD6D6)
-                } else {
-                    (ERROR_BG_LIGHT, ERROR_BORDER_RED, ERROR_TEXT_LIGHT)
-                }
-            } else if self.theme.is_dark() {
-                (
-                    self.theme.control_bg,
-                    self.theme.control_highlight,
-                    self.theme.control_text,
-                )
-            } else {
-                (
-                    tint_color(self.theme.control_highlight, 0.14),
-                    self.theme.control_highlight,
-                    self.theme.control_highlight,
-                )
-            };
+            let (banner_bg, banner_border, banner_fg) =
+                feedback_banner_colors(&self.theme, feedback.is_error);
             root = root.child(
                 div()
                     .bg(rgb(banner_bg))
@@ -1014,6 +1169,20 @@ mod tests {
             } else {
                 HaikuTheme::light()
             };
+            let sub_ratio =
+                renku_kit::wcag_contrast_ratio(subtext_color(&theme), theme.panel_bg);
+            assert!(
+                sub_ratio >= 4.5,
+                "subtext contrast {sub_ratio:.2} < 4.5 (dark={dark})"
+            );
+            for is_error in [false, true] {
+                let (bg, _, fg) = feedback_banner_colors(&theme, is_error);
+                let ratio = renku_kit::wcag_contrast_ratio(fg, bg);
+                assert!(
+                    ratio >= 4.5,
+                    "banner contrast {ratio:.2} < 4.5 (dark={dark}, error={is_error})"
+                );
+            }
             for selected in [false, true] {
                 let colors = position_card_colors(&theme, selected);
                 let ratio = renku_kit::wcag_contrast_ratio(colors.fg, colors.bg);
@@ -1022,6 +1191,12 @@ mod tests {
                     "card contrast {ratio:.2} < 4.5 (dark={dark}, selected={selected}, fg={:#06x}, bg={:#06x})",
                     colors.fg,
                     colors.bg
+                );
+                let badge = density_badge_color(&theme, colors, selected);
+                let badge_ratio = renku_kit::wcag_contrast_ratio(badge, colors.bg);
+                assert!(
+                    badge_ratio >= 4.5,
+                    "density badge contrast {badge_ratio:.2} < 4.5 (dark={dark}, selected={selected})"
                 );
             }
         }

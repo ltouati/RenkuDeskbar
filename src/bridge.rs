@@ -207,6 +207,24 @@ mod abi {
         pub flag: u8,
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct DbRecentRaw {
+        pub category: i32,
+        pub name: [c_char; 128],
+        pub path: [c_char; 1024],
+    }
+
+    impl Default for DbRecentRaw {
+        fn default() -> Self {
+            Self {
+                category: 0,
+                name: [0; 128],
+                path: [0; 1024],
+            }
+        }
+    }
+
     const _: () = {
         assert!(std::mem::size_of::<DbTeamRaw>() == 1068);
         assert!(std::mem::align_of::<DbTeamRaw>() == 4);
@@ -221,12 +239,16 @@ mod abi {
         assert!(std::mem::size_of::<DbIpcCommandRaw>() == 12);
         assert!(std::mem::align_of::<DbIpcCommandRaw>() == 4);
         assert!(std::mem::offset_of!(DbIpcCommandRaw, flag) == 8);
+        assert!(std::mem::size_of::<DbRecentRaw>() == 1156);
+        assert!(std::mem::align_of::<DbRecentRaw>() == 4);
+        assert!(std::mem::offset_of!(DbRecentRaw, name) == 4);
+        assert!(std::mem::offset_of!(DbRecentRaw, path) == 132);
     };
 }
 
 #[cfg(target_os = "haiku")]
 mod sys {
-    pub use super::abi::{DbIpcCommandRaw, DbTeamRaw, DbWindowRaw};
+    pub use super::abi::{DbIpcCommandRaw, DbRecentRaw, DbTeamRaw, DbWindowRaw};
     use std::ffi::{c_char, c_void};
 
     unsafe extern "C" {
@@ -267,6 +289,20 @@ mod sys {
             out_h: *mut i32,
         ) -> i32;
         pub fn renku_db_focus_window(token: i32, workspaces: u32) -> i32;
+        pub fn renku_db_minimize_window(token: i32) -> i32;
+        pub fn renku_db_query_workspaces(out_current: *mut i32, out_count: *mut i32) -> i32;
+        pub fn renku_db_activate_workspace(index: i32) -> i32;
+        pub fn renku_db_raise_deskbar_window() -> i32;
+        pub fn renku_db_move_deskbar_window(x: f32, y: f32) -> i32;
+        pub fn renku_db_init_popover_handle() -> i32;
+        pub fn renku_db_set_popover_focusable(focusable: i32) -> i32;
+        pub fn renku_db_launch_with_files(
+            app_path: *const c_char,
+            app_sig: *const c_char,
+            file_paths: *const *const c_char,
+            file_count: i32,
+        ) -> i32;
+        pub fn renku_db_list_recent_items(out: *mut DbRecentRaw, max_count: i32) -> i32;
         pub fn renku_db_close_window(token: i32) -> i32;
         pub fn renku_db_quit_team(team_id: i32) -> i32;
         pub fn renku_db_launch_path(path: *const c_char) -> i32;
@@ -297,9 +333,21 @@ mod sys {
         pub fn renku_db_watcher_start() -> i32;
         pub fn renku_db_watcher_take_events() -> u32;
         pub fn renku_db_watcher_stop() -> i32;
-        pub fn renku_db_ipc_install(initial_loc: i32, expanded: u8, always_on_top: u8) -> i32;
+        pub fn renku_db_ipc_install(
+            initial_loc: i32,
+            expanded: u8,
+            always_on_top: u8,
+            auto_raise: u8,
+            auto_hide: u8,
+        ) -> i32;
         pub fn renku_db_ipc_uninstall();
-        pub fn renku_db_ipc_update_state(loc: i32, expanded: u8, always_on_top: u8);
+        pub fn renku_db_ipc_update_state(
+            loc: i32,
+            expanded: u8,
+            always_on_top: u8,
+            auto_raise: u8,
+            auto_hide: u8,
+        );
         pub fn renku_db_ipc_poll_command(out: *mut DbIpcCommandRaw) -> i32;
         pub fn renku_db_notify_settings_changed() -> i32;
         pub fn renku_db_runtime_status() -> i32;
@@ -673,6 +721,202 @@ pub fn focus_window(token: i32, workspaces: u32) {
     let _ = (token, workspaces);
 }
 
+pub fn minimize_window(token: i32) {
+    #[cfg(target_os = "haiku")]
+    // SAFETY: Scalar window token forwarded to C++ helper.
+    unsafe {
+        let _ = sys::renku_db_minimize_window(token);
+    }
+    #[cfg(not(target_os = "haiku"))]
+    let _ = token;
+}
+
+/// Returns `(current_workspace_0based, total_workspace_count)`.
+pub fn query_workspaces() -> (i32, i32) {
+    #[cfg(target_os = "haiku")]
+    {
+        let mut cur: i32 = 0;
+        let mut count: i32 = 1;
+        // SAFETY: Valid stack out-pointers passed to C++ helper.
+        unsafe {
+            let _ = sys::renku_db_query_workspaces(&mut cur, &mut count);
+        }
+        let clamped_count = count.clamp(1, 32);
+        (cur.clamp(0, clamped_count - 1), clamped_count)
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        (0, 1)
+    }
+}
+
+pub fn activate_workspace(index: i32) {
+    if !(0..32).contains(&index) {
+        return;
+    }
+    #[cfg(target_os = "haiku")]
+    // SAFETY: Non-negative workspace index validated in C++ helper before activation.
+    unsafe {
+        let _ = sys::renku_db_activate_workspace(index);
+    }
+    #[cfg(not(target_os = "haiku"))]
+    let _ = index;
+}
+
+/// Raises Deskbar's native window to the front without stealing keyboard focus
+/// (used by Auto-Raise when `always_on_top` is disabled).
+pub fn raise_deskbar_window() {
+    #[cfg(target_os = "haiku")]
+    // SAFETY: Dispatches an asynchronous BMessenger message onto Window 0's looper.
+    unsafe {
+        let _ = sys::renku_db_raise_deskbar_window();
+    }
+}
+
+/// Moves Deskbar's native Window 0 directly via `BWindow::MoveTo(x, y)` on
+/// Window 0's looper, allowing off-edge Auto-Hide positions without `renku-window`
+/// full-width screen clamping.
+pub fn move_deskbar_window(x: f32, y: f32) {
+    if !x.is_finite() || !y.is_finite() {
+        return;
+    }
+    #[cfg(target_os = "haiku")]
+    // SAFETY: Finite scalar coordinates posted asynchronously onto Window 0's looper.
+    unsafe {
+        let _ = sys::renku_db_move_deskbar_window(x, y);
+    }
+    #[cfg(not(target_os = "haiku"))]
+    let _ = (x, y);
+}
+
+/// Captures a verified `BMessenger` to Window 1 (`"DeskbarPopover"`) once at
+/// startup so subsequent focusability toggles never scan `be_app`.
+pub fn init_popover_handle() -> bool {
+    #[cfg(target_os = "haiku")]
+    // SAFETY: Stateless one-time lookup storing a verified BMessenger under gIpcMutex.
+    unsafe {
+        sys::renku_db_init_popover_handle() == 0
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        true
+    }
+}
+
+/// Toggles `B_AVOID_FOCUS` on Window 1 (`"DeskbarPopover"`): enabled when
+/// opening the interactive Renku Menu (so type-to-filter & keyboard navigation
+/// work natively), disabled for hover previews/tooltips so they never steal focus.
+/// Returns `true` when the native flag update succeeded.
+pub fn set_popover_focusable(focusable: bool) -> bool {
+    #[cfg(target_os = "haiku")]
+    // SAFETY: Scalar boolean passed to C++ BWindow flag/focus helper using cached BMessenger.
+    unsafe {
+        sys::renku_db_set_popover_focusable(i32::from(focusable)) == 0
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = focusable;
+        true
+    }
+}
+
+/// Launches or delivers `B_REFS_RECEIVED` for `file_paths` to the target app.
+pub fn launch_with_files(app_path: &str, app_sig: &str, file_paths: &[String]) -> bool {
+    if file_paths.is_empty() || (app_path.is_empty() && app_sig.is_empty()) {
+        return false;
+    }
+    #[cfg(target_os = "haiku")]
+    {
+        // Fail closed on interior NUL bytes in app_path/app_sig rather than silently dropping them.
+        let c_app_path = if app_path.is_empty() {
+            None
+        } else {
+            let Ok(c) = std::ffi::CString::new(app_path) else {
+                return false;
+            };
+            Some(c)
+        };
+        let c_app_sig = if app_sig.is_empty() {
+            None
+        } else {
+            let Ok(c) = std::ffi::CString::new(app_sig) else {
+                return false;
+            };
+            Some(c)
+        };
+        let c_files: Vec<std::ffi::CString> = file_paths
+            .iter()
+            .take(32)
+            .filter_map(|p| std::ffi::CString::new(p.as_str()).ok())
+            .collect();
+        if c_files.is_empty() {
+            return false;
+        }
+        let ptrs: Vec<*const std::ffi::c_char> = c_files.iter().map(|c| c.as_ptr()).collect();
+        let p_app = c_app_path
+            .as_ref()
+            .map_or(std::ptr::null(), |c| c.as_ptr());
+        let p_sig = c_app_sig.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
+        // SAFETY: All CStrings live for the entire FFI call; `ptrs.len()` fits in i32 (<= 32).
+        unsafe {
+            sys::renku_db_launch_with_files(p_app, p_sig, ptrs.as_ptr(), ptrs.len() as i32) == 0
+        }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = (app_path, app_sig, file_paths);
+        false
+    }
+}
+
+/// Queries Haiku `BRoster` recent applications, documents, and folders.
+pub fn list_recent_items() -> Vec<crate::menu::RecentItem> {
+    #[cfg(target_os = "haiku")]
+    {
+        const MAX_RECENT: usize = 32;
+        let mut raw = vec![sys::DbRecentRaw::default(); MAX_RECENT];
+        // SAFETY: `raw` has capacity `MAX_RECENT` valid `DbRecentRaw` elements.
+        let count = unsafe { sys::renku_db_list_recent_items(raw.as_mut_ptr(), MAX_RECENT as i32) };
+        if count <= 0 {
+            return Vec::new();
+        }
+        let n = (count as usize).min(MAX_RECENT);
+        let mut out = Vec::with_capacity(n);
+        for item in &raw[..n] {
+            let name: String = sys::c_buf_to_string(&item.name)
+                .chars()
+                .filter(|&c| !crate::menu::is_unsafe_ui_char(c))
+                .collect();
+            let path = sys::c_buf_to_string(&item.path);
+            if name.is_empty()
+                || name.starts_with('.')
+                || !path.starts_with('/')
+                || path.chars().any(crate::menu::is_unsafe_ui_char)
+                || std::path::Path::new(&path)
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                continue;
+            }
+            let category = match item.category {
+                0 => crate::menu::RecentCategory::Application,
+                2 => crate::menu::RecentCategory::Folder,
+                _ => crate::menu::RecentCategory::Document,
+            };
+            out.push(crate::menu::RecentItem {
+                name,
+                path,
+                category,
+            });
+        }
+        out
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        Vec::new()
+    }
+}
+
 pub fn close_window(token: i32) {
     #[cfg(target_os = "haiku")]
     // SAFETY: Scalar window token forwarded to C++ helper.
@@ -882,7 +1126,13 @@ pub fn stop_watcher() {
     }
 }
 
-pub fn install_deskbar_ipc(position: DeskbarPosition, expanded: bool, always_on_top: bool) {
+pub fn install_deskbar_ipc(
+    position: DeskbarPosition,
+    expanded: bool,
+    always_on_top: bool,
+    auto_raise: bool,
+    auto_hide: bool,
+) {
     #[cfg(target_os = "haiku")]
     // SAFETY: Registers Deskbar IPC filter on active BApplication; paired with `uninstall_deskbar_ipc`.
     unsafe {
@@ -890,10 +1140,12 @@ pub fn install_deskbar_ipc(position: DeskbarPosition, expanded: bool, always_on_
             position.to_haiku_location(),
             u8::from(expanded),
             u8::from(always_on_top),
+            u8::from(auto_raise),
+            u8::from(auto_hide),
         );
     }
     #[cfg(not(target_os = "haiku"))]
-    let _ = (position, expanded, always_on_top);
+    let _ = (position, expanded, always_on_top, auto_raise, auto_hide);
 }
 
 pub fn uninstall_deskbar_ipc() {
@@ -904,7 +1156,13 @@ pub fn uninstall_deskbar_ipc() {
     }
 }
 
-pub fn update_deskbar_ipc_state(position: DeskbarPosition, expanded: bool, always_on_top: bool) {
+pub fn update_deskbar_ipc_state(
+    position: DeskbarPosition,
+    expanded: bool,
+    always_on_top: bool,
+    auto_raise: bool,
+    auto_hide: bool,
+) {
     #[cfg(target_os = "haiku")]
     // SAFETY: Updates atomic/mutex-guarded IPC state in C++ bridge with scalar args.
     unsafe {
@@ -912,10 +1170,12 @@ pub fn update_deskbar_ipc_state(position: DeskbarPosition, expanded: bool, alway
             position.to_haiku_location(),
             u8::from(expanded),
             u8::from(always_on_top),
+            u8::from(auto_raise),
+            u8::from(auto_hide),
         );
     }
     #[cfg(not(target_os = "haiku"))]
-    let _ = (position, expanded, always_on_top);
+    let _ = (position, expanded, always_on_top, auto_raise, auto_hide);
 }
 
 pub fn decode_ipc_command(kind: i32, value: i32, flag: u8) -> Option<DeskbarIpcCommand> {

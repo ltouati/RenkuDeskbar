@@ -5,31 +5,34 @@
 //! Window 0 (Deskbar) and Window 1 (Floating Popover).
 
 use crate::types::{
-    BoundedIconCache, ContextMenuTarget, MenuSlideAnim, Palette, PinDragState, PopoverMode,
-    PreparedMenuPane, PreparedMenuRow, PreviewContent, PreviewWindowCard, ShellApp,
+    AppDropTarget, BoundedIconCache, ContextMenuTarget, MenuSlideAnim, Palette, PinDragState,
+    PopoverMode, PreparedMenuPane, PreparedMenuRow, PreviewContent, PreviewWindowCard, ShellApp,
     VISIBLE_MENU_FOLDER_ROWS, VISIBLE_MENU_ROOT_ROWS, bgra_to_render_image,
 };
 use gpui::{AnyWindowHandle, AppContext, Context, RenderImage};
 use gpui_renku::RenkuPlatform;
 use renku_deskbar::bridge::{self, DeskbarIpcCommand, ScreenInfo, TrayStatus};
+use renku_deskbar::edge_visibility::{EdgeVisibilityController, compute_auto_hide_frame};
 use renku_deskbar::i18n::Catalog;
 use renku_deskbar::live_preview::{
     LivePreviewWorker, live_preview_interval_ms, sampled_bgra_hash,
 };
 use renku_deskbar::menu::{
-    MenuAppEntry, MenuFolderNav, MenuSection, MenuSlideDirection, load_system_applications,
-    load_system_preferences,
+    MenuAppEntry, MenuFolderNav, MenuSection, MenuSlideDirection, RecentCategory, RecentItem,
+    filter_menu_entries, is_unsafe_ui_char, load_system_applications, load_system_preferences,
 };
 use renku_deskbar::pinned::{
     PinnedApp, PinnedSlot, PinnedStore, RunningAppEntry, merge_pinned_and_running,
 };
 use renku_deskbar::position::{
-    DeskbarPosition, DeskbarSettings, ScreenRect, compute_bar_rect_with_tray_height,
+    DeskbarPosition, DeskbarSettings, ScreenRect, compute_bar_rect_with_density,
     compute_popover_rect,
 };
 use renku_deskbar::preview::{
-    HoverPreviewController, HoverTransition, MAX_PREVIEW_CARDS, PointerPopoverAction,
-    PreviewAnchor, compute_preview_popover_size, evaluate_global_pointer, rect_contains,
+    AppClickAction, HoverPreviewController, HoverTransition, MAX_PREVIEW_WINDOWS_TOTAL,
+    PointerPopoverAction, PreviewAnchor, compute_preview_popover_size,
+    compute_tooltip_popover_size, decide_app_click_action, evaluate_global_pointer,
+    preview_page_count, preview_page_slice, rect_contains,
 };
 use renku_deskbar::replicants::{
     ReplicantTrayMetrics, clock_box_width, compute_tray_frame_horizontal,
@@ -56,10 +59,16 @@ pub struct DeskbarModel {
     pub pinned_slots: Vec<PinnedSlot>,
     pub running_apps: Vec<RunningAppEntry>,
     pub screen: ScreenInfo,
+    pub base_bar_rect: ScreenRect,
     pub bar_rect: ScreenRect,
+    pub edge_ctrl: EdgeVisibilityController,
     pub popover_rect: Option<ScreenRect>,
+    pub popover_opened_at: Instant,
+    pub popover_focusable: bool,
     pub last_mouse_buttons: u32,
     pub tray: TrayStatus,
+    pub workspace_current: i32,
+    pub workspace_count: i32,
     pub replicants: ReplicantTrayMetrics,
     pub last_tray_config: Option<(ScreenRect, bool, u32, u32, bool)>,
     pub force_dark: Option<bool>,
@@ -73,12 +82,19 @@ pub struct DeskbarModel {
     pub stale_preview_images: Vec<Arc<RenderImage>>,
     pub menu_apps: Vec<MenuAppEntry>,
     pub menu_prefs: Vec<MenuAppEntry>,
+    pub menu_recent: Vec<RecentItem>,
+    pub menu_search: String,
+    pub menu_selected_idx: usize,
+    pub menu_keyboard_active: bool,
     pub menu_nav: MenuFolderNav,
     pub menu_slide: Option<MenuSlideAnim>,
     pub hover_ctrl: HoverPreviewController,
     pub manual_preview_lock: bool,
     pub popover: PopoverMode,
     pub pin_drag: Option<PinDragState>,
+    pub vert_running_scroll: usize,
+    pub overflow_scroll: usize,
+    pub drop_targets: Vec<AppDropTarget>,
     pub last_tick: Instant,
     pub last_clock_refresh: Instant,
     pub last_apps_refresh: Instant,
@@ -111,21 +127,16 @@ impl DeskbarModel {
         img
     }
 
-    pub fn recompute_bar_frame(&mut self) -> bool {
-        let next_rect = compute_bar_rect_with_tray_height(
-            self.screen.bounds,
-            self.settings.position,
-            self.settings.expanded,
-            self.pinned_slots.len(),
-            self.running_apps.len(),
-            self.replicants.content_h,
-        );
-        let moved = (next_rect.x - self.bar_rect.x).abs() >= 1.0
-            || (next_rect.y - self.bar_rect.y).abs() >= 1.0
-            || (next_rect.w - self.bar_rect.w).abs() >= 1.0
+    pub fn apply_bar_window_rect(&mut self, next_rect: ScreenRect) -> bool {
+        let pos_changed = (next_rect.x - self.bar_rect.x).abs() >= 1.0
+            || (next_rect.y - self.bar_rect.y).abs() >= 1.0;
+        let size_changed = (next_rect.w - self.bar_rect.w).abs() >= 1.0
             || (next_rect.h - self.bar_rect.h).abs() >= 1.0;
-        if moved {
-            self.bar_rect = next_rect;
+        if !pos_changed && !size_changed {
+            return false;
+        }
+        self.bar_rect = next_rect;
+        if size_changed {
             if let Some(bar_handle) = self.bar_handle {
                 self.platform.set_window_frame(
                     bar_handle,
@@ -135,8 +146,79 @@ impl DeskbarModel {
                     next_rect.h.round() as u32,
                 );
             }
+            if self.settings.auto_hide && self.edge_ctrl.reveal_eased() < 0.999 {
+                bridge::move_deskbar_window(next_rect.x, next_rect.y);
+            }
+        } else {
+            // Pure translation (Auto-Hide slide): move via native BWindow::MoveTo
+            // so renku-window's full-frame screen clamp never pins Deskbar back on-screen (C-2).
+            bridge::move_deskbar_window(next_rect.x, next_rect.y);
         }
-        moved
+        true
+    }
+
+    pub fn sync_ipc_state(&self) {
+        bridge::update_deskbar_ipc_state(
+            self.settings.position,
+            self.settings.expanded,
+            self.settings.always_on_top,
+            self.settings.auto_raise,
+            self.settings.auto_hide,
+        );
+    }
+
+    pub fn is_same_preview_app(&self, signature: &str, path: &str) -> bool {
+        matches!(
+            &self.popover,
+            PopoverMode::WindowPreview(c)
+                if (!signature.is_empty()
+                    && c.anchor.signature.eq_ignore_ascii_case(signature))
+                    || (!path.is_empty() && c.anchor.path == path)
+        )
+    }
+
+    pub fn recompute_bar_frame(&mut self) -> bool {
+        let base_rect = compute_bar_rect_with_density(
+            self.screen.bounds,
+            self.settings.position,
+            self.settings.density,
+            self.settings.expanded,
+            self.pinned_slots.len(),
+            self.running_apps.len(),
+            self.replicants.content_h,
+        );
+        self.base_bar_rect = base_rect;
+        let visible_rect = if self.settings.auto_hide {
+            compute_auto_hide_frame(
+                base_rect,
+                self.screen.bounds,
+                self.settings.position,
+                self.edge_ctrl.reveal_eased(),
+            )
+        } else {
+            base_rect
+        };
+        self.apply_bar_window_rect(visible_rect)
+    }
+
+    pub fn refresh_workspaces(&mut self) -> bool {
+        let (cur, cnt) = bridge::query_workspaces();
+        let changed = cur != self.workspace_current || cnt != self.workspace_count;
+        self.workspace_current = cur;
+        self.workspace_count = cnt;
+        changed
+    }
+
+    pub fn switch_workspace_delta(&mut self, delta: i32, cx: &mut Context<Self>) {
+        if self.workspace_count <= 1 || delta == 0 {
+            return;
+        }
+        let next = (self.workspace_current + delta).clamp(0, self.workspace_count - 1);
+        if next != self.workspace_current {
+            bridge::activate_workspace(next);
+            self.workspace_current = next;
+            cx.notify();
+        }
     }
 
     pub fn sync_replicant_tray(&mut self) {
@@ -252,6 +334,7 @@ impl DeskbarModel {
     pub fn active_preview_anchor_screen(&self) -> Option<ScreenRect> {
         let local = match &self.popover {
             PopoverMode::WindowPreview(c) => Some(c.anchor.anchor_local),
+            PopoverMode::AppTooltip { anchor_local, .. } => Some(*anchor_local),
             _ => self.hover_ctrl.pending_anchor().map(|a| a.anchor_local),
         }?;
         Some(ScreenRect::new(
@@ -265,30 +348,150 @@ impl DeskbarModel {
     pub fn refresh_menus(&mut self) {
         self.menu_apps = load_system_applications();
         self.menu_prefs = load_system_preferences();
+        self.menu_recent = bridge::list_recent_items();
     }
 
     pub fn reset_menu_navigation(&mut self) {
         self.menu_nav.reset();
         self.menu_slide = None;
+        self.menu_search.clear();
+        self.menu_selected_idx = 0;
+        self.menu_keyboard_active = false;
+    }
+
+    /// Resolves `self.menu_selected_idx` directly against the complete active
+    /// list (search hits, Recent items, or active folder) rather than the
+    /// scrolled viewport slice, so mouse scrolling before pressing `Enter`
+    /// never launches the wrong entry (`M-2`).
+    pub fn resolve_selected_menu_row(&self, section: MenuSection) -> Option<(String, String, bool)> {
+        if !self.menu_search.trim().is_empty() {
+            let hits = filter_menu_entries(
+                &self.menu_apps,
+                &self.menu_prefs,
+                &self.menu_recent,
+                &self.menu_search,
+                64,
+            );
+            let item = hits.get(self.menu_selected_idx)?;
+            return Some((item.name.clone(), item.path.clone(), item.is_folder));
+        }
+        if section == MenuSection::Recent {
+            let item = self.menu_recent.get(self.menu_selected_idx)?;
+            return Some((item.name.clone(), item.path.clone(), false));
+        }
+        let entries = self.menu_nav.resolve(self.menu_root_for(section));
+        let item = entries.get(self.menu_selected_idx)?;
+        Some((item.name.clone(), item.path.clone(), item.is_folder))
     }
 
     fn menu_root_for(&self, section: MenuSection) -> &[MenuAppEntry] {
         match section {
             MenuSection::Applications => &self.menu_apps,
             MenuSection::Preferences => &self.menu_prefs,
-            MenuSection::Position => &[],
+            MenuSection::Recent | MenuSection::Position => &[],
         }
     }
 
     /// Prepares ONLY the visible slice (`<= 11` rows) of the currently navigated
-    /// menu folder directly from `menu_apps`/`menu_prefs`, avoiding recursive
-    /// cloning of nested folder trees at 60 FPS.
+    /// menu folder or inline search results, avoiding deep clones at 60 FPS.
     pub fn prepare_active_menu_pane(&mut self, section: MenuSection) -> PreparedMenuPane {
+        let search_active = !self.menu_search.trim().is_empty();
+        if search_active {
+            let visible_rows = VISIBLE_MENU_FOLDER_ROWS;
+            let hits = filter_menu_entries(
+                &self.menu_apps,
+                &self.menu_prefs,
+                &self.menu_recent,
+                &self.menu_search,
+                64,
+            );
+            let total_entries = hits.len();
+            let max_scroll = total_entries.saturating_sub(visible_rows);
+            let scroll_offset = self.menu_nav.scroll_offset().min(max_scroll);
+            let slice_meta: Vec<(String, String, bool, usize, bool, bool)> = hits
+                .into_iter()
+                .skip(scroll_offset)
+                .take(visible_rows)
+                .map(|e| {
+                    let non_app_recent = self.menu_recent.iter().any(|r| {
+                        r.path == e.path && r.category != RecentCategory::Application
+                    });
+                    let pinnable = !non_app_recent;
+                    let is_pin = pinnable && self.is_menu_entry_pinned(&e);
+                    (e.name, e.path, false, 0, is_pin, pinnable)
+                })
+                .collect();
+            let rows = slice_meta
+                .into_iter()
+                .map(|(name, path, is_folder, child_count, is_pinned, pinnable)| {
+                    let icon = self.icon_for(&path, "");
+                    PreparedMenuRow {
+                        name,
+                        path,
+                        is_folder,
+                        child_count,
+                        icon,
+                        is_pinned,
+                        pinnable,
+                    }
+                })
+                .collect();
+            return PreparedMenuPane {
+                folder_title: None,
+                total_entries,
+                visible_rows,
+                scroll_offset,
+                max_scroll,
+                rows,
+            };
+        }
+
+        if section == MenuSection::Recent {
+            let visible_rows = VISIBLE_MENU_FOLDER_ROWS;
+            let total_entries = self.menu_recent.len();
+            let max_scroll = total_entries.saturating_sub(visible_rows);
+            let scroll_offset = self.menu_nav.scroll_offset().min(max_scroll);
+            let slice_meta: Vec<(String, String, bool, bool)> = self
+                .menu_recent
+                .iter()
+                .skip(scroll_offset)
+                .take(visible_rows)
+                .map(|r| {
+                    let pinnable = r.category == RecentCategory::Application;
+                    let is_pin = pinnable && self.pinned_store.is_pinned("", &r.path);
+                    (r.name.clone(), r.path.clone(), is_pin, pinnable)
+                })
+                .collect();
+            let rows = slice_meta
+                .into_iter()
+                .map(|(name, path, is_pinned, pinnable)| {
+                    let icon = self.icon_for(&path, "");
+                    PreparedMenuRow {
+                        name,
+                        path,
+                        is_folder: false,
+                        child_count: 0,
+                        icon,
+                        is_pinned,
+                        pinnable,
+                    }
+                })
+                .collect();
+            return PreparedMenuPane {
+                folder_title: None,
+                total_entries,
+                visible_rows,
+                scroll_offset,
+                max_scroll,
+                rows,
+            };
+        }
+
         let folder_title = self.menu_nav.current_folder().map(str::to_string);
         let visible_rows = if folder_title.is_some() {
-            VISIBLE_MENU_FOLDER_ROWS
+            VISIBLE_MENU_FOLDER_ROWS.saturating_sub(1)
         } else {
-            VISIBLE_MENU_ROOT_ROWS
+            VISIBLE_MENU_ROOT_ROWS.saturating_sub(1)
         };
         let (total_entries, max_scroll, scroll_offset, slice_meta) = {
             let entries = self.menu_nav.resolve(self.menu_root_for(section));
@@ -327,6 +530,7 @@ impl DeskbarModel {
                     child_count,
                     icon,
                     is_pinned,
+                    pinnable: !is_folder,
                 }
             })
             .collect();
@@ -418,40 +622,42 @@ impl DeskbarModel {
 
     pub fn set_position(&mut self, pos: DeskbarPosition, expanded: bool, cx: &mut Context<Self>) {
         self.pin_drag = None;
+        self.vert_running_scroll = 0;
         self.settings.position = pos;
         self.settings.expanded = expanded;
         self.save_settings();
-        bridge::update_deskbar_ipc_state(pos, expanded, self.settings.always_on_top);
+        self.sync_ipc_state();
         self.hide_popover(cx);
+        self.edge_ctrl.reset_revealed();
 
         self.screen = bridge::query_screen();
-        let rect = compute_bar_rect_with_tray_height(
-            self.screen.bounds,
-            pos,
-            expanded,
-            self.pinned_slots.len(),
-            self.running_apps.len(),
-            self.replicants.content_h,
-        );
-        self.bar_rect = rect;
-        if let Some(bar_handle) = self.bar_handle {
-            self.platform.set_window_frame(
-                bar_handle,
-                rect.x,
-                rect.y,
-                rect.w.round() as u32,
-                rect.h.round() as u32,
-            );
-        }
+        let _ = self.recompute_bar_frame();
         self.last_tray_config = None;
         self.sync_replicant_tray();
+        cx.notify();
+    }
+
+    pub fn set_auto_hide(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.settings.auto_hide = enabled;
+        self.save_settings();
+        self.sync_ipc_state();
+        if !enabled && self.edge_ctrl.reset_revealed() {
+            let _ = self.recompute_bar_frame();
+        }
+        cx.notify();
+    }
+
+    pub fn set_auto_raise(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.settings.auto_raise = enabled;
+        self.save_settings();
+        self.sync_ipc_state();
         cx.notify();
     }
 
     pub fn set_always_on_top(&mut self, on_top: bool, cx: &mut Context<Self>) {
         self.settings.always_on_top = on_top;
         self.save_settings();
-        bridge::update_deskbar_ipc_state(self.settings.position, self.settings.expanded, on_top);
+        self.sync_ipc_state();
         if let Some(bar_handle) = self.bar_handle {
             self.platform.set_window_always_on_top(bar_handle, on_top);
         }
@@ -460,12 +666,14 @@ impl DeskbarModel {
 
     /// Reloads `settings.json` and `pinned.json` from disk after an external
     /// edit (such as `RenkuDeskbar Preferences`) and applies position, layout,
-    /// clock, window-level, preview, and pinned-app changes live.
+    /// density, auto-hide/raise, clock, window-level, preview, and pinned-app
+    /// changes live.
     pub fn reload_settings_from_disk(&mut self, cx: &mut Context<Self>) {
         let next_settings = DeskbarSettings::load(&self.settings_path);
         let next_pins = PinnedStore::load_or_default(&self.pinned_path);
 
         let geom_changed = next_settings.position != self.settings.position
+            || next_settings.density != self.settings.density
             || next_settings.expanded != self.settings.expanded
             || next_settings.show_date != self.settings.show_date
             || next_settings.show_seconds != self.settings.show_seconds;
@@ -474,9 +682,15 @@ impl DeskbarModel {
         self.settings = next_settings;
         self.pinned_store = next_pins;
         self.pin_drag = None;
+        if !self.settings.auto_hide {
+            self.edge_ctrl.reset_revealed();
+        }
 
         if !self.settings.show_window_previews
-            && matches!(self.popover, PopoverMode::WindowPreview(_))
+            && matches!(
+                self.popover,
+                PopoverMode::WindowPreview(_) | PopoverMode::AppTooltip { .. }
+            )
         {
             let _ = self.hover_ctrl.dismiss();
             self.hide_popover(cx);
@@ -486,11 +700,7 @@ impl DeskbarModel {
         }
 
         self.refresh_teams();
-        bridge::update_deskbar_ipc_state(
-            self.settings.position,
-            self.settings.expanded,
-            self.settings.always_on_top,
-        );
+        self.sync_ipc_state();
         if aot_changed && let Some(bar_handle) = self.bar_handle {
             self.platform
                 .set_window_always_on_top(bar_handle, self.settings.always_on_top);
@@ -507,7 +717,11 @@ impl DeskbarModel {
         let Some(pop_handle) = self.popover_handle else {
             return;
         };
+        if self.settings.auto_hide && self.edge_ctrl.reset_revealed() {
+            let _ = self.recompute_bar_frame();
+        }
         self.popover_rect = Some(pop_rect);
+        self.popover_opened_at = Instant::now();
         self.platform.set_window_frame(
             pop_handle,
             pop_rect.x,
@@ -516,6 +730,12 @@ impl DeskbarModel {
             pop_rect.h.round() as u32,
         );
         self.platform.set_window_visible(pop_handle, true);
+        let want_focusable = matches!(self.popover, PopoverMode::RenkuMenu { .. });
+        if (want_focusable != self.popover_focusable || want_focusable)
+            && bridge::set_popover_focusable(want_focusable)
+        {
+            self.popover_focusable = want_focusable;
+        }
         cx.notify();
     }
 
@@ -525,17 +745,46 @@ impl DeskbarModel {
         }
         self.preview_generation = self.preview_generation.wrapping_add(1);
         let _ = self.live_preview.drain_updates();
+
+        // Compact tooltip for non-running pinned app icons (avoids empty box).
+        if anchor.team_ids.is_empty() {
+            let (pw, ph) = compute_tooltip_popover_size(&anchor.app_name);
+            let pop_rect = compute_popover_rect(
+                self.screen.bounds,
+                self.base_bar_rect,
+                self.settings.position,
+                anchor.anchor_local,
+                pw,
+                ph,
+            );
+            self.stash_preview_thumbnails();
+            self.popover = PopoverMode::AppTooltip {
+                name: anchor.app_name,
+                anchor_local: anchor.anchor_local,
+            };
+            self.show_popover_at(pop_rect, cx);
+            return;
+        }
+
         bridge::keep_window_previews(true);
+        let (current_ws, workspace_count) = bridge::query_workspaces();
+        self.workspace_current = current_ws;
+        self.workspace_count = workspace_count;
+
         let wins = bridge::list_team_windows(&anchor.team_ids);
-        let mut cards = Vec::with_capacity(wins.len().min(MAX_PREVIEW_CARDS));
-        for w in wins.into_iter().take(MAX_PREVIEW_CARDS) {
-            let (thumb, content_hash) = match self.preview_session.capture_borrowed(w.token) {
-                Some((width, height, slice)) => {
-                    let hash = sampled_bgra_hash(width, height, slice);
-                    let img = bgra_to_render_image(width, height, slice.to_vec());
-                    (img, hash)
+        let mut cards = Vec::with_capacity(wins.len().min(MAX_PREVIEW_WINDOWS_TOTAL));
+        for (idx, w) in wins.into_iter().take(MAX_PREVIEW_WINDOWS_TOTAL).enumerate() {
+            let (thumb, content_hash) = if idx < renku_deskbar::preview::MAX_PREVIEW_CARDS {
+                match self.preview_session.capture_borrowed(w.token) {
+                    Some((width, height, slice)) => {
+                        let hash = sampled_bgra_hash(width, height, slice);
+                        let img = bgra_to_render_image(width, height, slice.to_vec());
+                        (img, hash)
+                    }
+                    None => (None, 0),
                 }
-                None => (None, 0),
+            } else {
+                (None, 0)
             };
             cards.push(PreviewWindowCard {
                 info: w,
@@ -543,10 +792,31 @@ impl DeskbarModel {
                 content_hash,
             });
         }
-        let (pw, ph) = compute_preview_popover_size(cards.len(), self.screen.bounds.w);
+
+        if cards.is_empty() && anchor.is_pinned {
+            let (pw, ph) = compute_tooltip_popover_size(&anchor.app_name);
+            let pop_rect = compute_popover_rect(
+                self.screen.bounds,
+                self.base_bar_rect,
+                self.settings.position,
+                anchor.anchor_local,
+                pw,
+                ph,
+            );
+            self.stash_preview_thumbnails();
+            self.popover = PopoverMode::AppTooltip {
+                name: anchor.app_name,
+                anchor_local: anchor.anchor_local,
+            };
+            self.show_popover_at(pop_rect, cx);
+            return;
+        }
+
+        let visible_on_page = preview_page_slice(cards.len(), 0).len();
+        let (pw, ph) = compute_preview_popover_size(visible_on_page, self.screen.bounds.w);
         let pop_rect = compute_popover_rect(
             self.screen.bounds,
-            self.bar_rect,
+            self.base_bar_rect,
             self.settings.position,
             anchor.anchor_local,
             pw,
@@ -556,14 +826,55 @@ impl DeskbarModel {
         self.popover = PopoverMode::WindowPreview(PreviewContent {
             anchor,
             windows: cards,
+            page: 0,
+            current_ws,
+            workspace_count,
         });
         self.last_preview_refresh = Instant::now();
         self.show_popover_at(pop_rect, cx);
     }
 
-    /// Drains changed frames from [`LivePreviewWorker`] into the open preview
-    /// popover (evicting replaced GPU atlas textures cleanly) and submits the
-    /// next non-blocking capture batch on an adaptive cadence.
+    pub fn set_preview_page(&mut self, next_page: usize, cx: &mut Context<Self>) {
+        let mut next_rect: Option<ScreenRect> = None;
+        if let PopoverMode::WindowPreview(content) = &mut self.popover {
+            let total_pages = preview_page_count(content.windows.len());
+            let clamped = next_page.min(total_pages.saturating_sub(1));
+            if clamped == content.page {
+                return;
+            }
+            content.page = clamped;
+            let range = preview_page_slice(content.windows.len(), clamped);
+            for card in &mut content.windows[range.clone()] {
+                if card.thumbnail.is_none()
+                    && let Some((width, height, slice)) =
+                        self.preview_session.capture_borrowed(card.info.token)
+                {
+                    card.content_hash = sampled_bgra_hash(width, height, slice);
+                    card.thumbnail = bgra_to_render_image(width, height, slice.to_vec());
+                }
+            }
+            let (pw, ph) = compute_preview_popover_size(range.len(), self.screen.bounds.w);
+            next_rect = Some(compute_popover_rect(
+                self.screen.bounds,
+                self.base_bar_rect,
+                self.settings.position,
+                content.anchor.anchor_local,
+                pw,
+                ph,
+            ));
+        }
+        self.preview_generation = self.preview_generation.wrapping_add(1);
+        let _ = self.live_preview.drain_updates();
+        if let Some(rect) = next_rect {
+            self.show_popover_at(rect, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// Drains changed frames from [`LivePreviewWorker`] into the visible page
+    /// of the open preview popover and submits the next non-blocking capture
+    /// batch on an adaptive cadence.
     fn tick_live_previews(&mut self, now: Instant) -> bool {
         let updates = self.live_preview.drain_updates();
         let PopoverMode::WindowPreview(content) = &mut self.popover else {
@@ -572,14 +883,16 @@ impl DeskbarModel {
         if content.windows.is_empty() {
             return false;
         }
-
+        let range = preview_page_slice(content.windows.len(), content.page);
         let expected_gen = self.preview_generation;
         let mut dirty = false;
         for upd in updates {
             if upd.generation != expected_gen {
                 continue;
             }
-            if let Some(card) = content.windows.iter_mut().find(|c| c.info.token == upd.token)
+            if let Some(card) = content.windows[range.clone()]
+                .iter_mut()
+                .find(|c| c.info.token == upd.token)
                 && upd.hash != card.content_hash
                 && let Some(new_img) =
                     bgra_to_render_image(upd.preview.width, upd.preview.height, upd.preview.bgra)
@@ -592,10 +905,10 @@ impl DeskbarModel {
             }
         }
 
-        let interval = Duration::from_millis(live_preview_interval_ms(content.windows.len()));
+        let visible_slice = &content.windows[range];
+        let interval = Duration::from_millis(live_preview_interval_ms(visible_slice.len()));
         if now.duration_since(self.last_preview_refresh) >= interval {
-            let batch: Vec<(i32, u64)> = content
-                .windows
+            let batch: Vec<(i32, u64)> = visible_slice
                 .iter()
                 .map(|c| (c.info.token, c.content_hash))
                 .collect();
@@ -629,11 +942,15 @@ impl DeskbarModel {
             if content.windows.is_empty() {
                 should_hide = true;
             } else {
-                let (pw, ph) =
-                    compute_preview_popover_size(content.windows.len(), self.screen.bounds.w);
+                let total_pages = preview_page_count(content.windows.len());
+                if content.page >= total_pages {
+                    content.page = total_pages.saturating_sub(1);
+                }
+                let range = preview_page_slice(content.windows.len(), content.page);
+                let (pw, ph) = compute_preview_popover_size(range.len(), self.screen.bounds.w);
                 remaining_rect = Some(compute_popover_rect(
                     self.screen.bounds,
-                    self.bar_rect,
+                    self.base_bar_rect,
                     self.settings.position,
                     content.anchor.anchor_local,
                     pw,
@@ -664,10 +981,10 @@ impl DeskbarModel {
         self.stash_preview_thumbnails();
         self.refresh_menus();
         self.reset_menu_navigation();
-        let (pw, ph) = (324.0f32, 430.0f32);
+        let (pw, ph) = (380.0f32, 464.0f32);
         let pop_rect = compute_popover_rect(
             self.screen.bounds,
-            self.bar_rect,
+            self.base_bar_rect,
             self.settings.position,
             anchor_local,
             pw,
@@ -675,6 +992,62 @@ impl DeskbarModel {
         );
         self.popover = PopoverMode::RenkuMenu {
             section: MenuSection::Applications,
+            anchor_local,
+        };
+        self.show_popover_at(pop_rect, cx);
+    }
+
+    pub fn open_clock_context_menu(&mut self, anchor_local: ScreenRect, cx: &mut Context<Self>) {
+        self.pin_drag = None;
+        if self.popover_handle.is_none() {
+            return;
+        }
+        let _ = self.hover_ctrl.dismiss();
+        self.stash_preview_thumbnails();
+        let (pw, ph) = (264.0f32, 166.0f32);
+        let pop_rect = compute_popover_rect(
+            self.screen.bounds,
+            self.base_bar_rect,
+            self.settings.position,
+            anchor_local,
+            pw,
+            ph,
+        );
+        self.popover = PopoverMode::ClockContext;
+        self.show_popover_at(pop_rect, cx);
+    }
+
+    pub fn open_overflow_popover(
+        &mut self,
+        items: Vec<RunningAppEntry>,
+        anchor_local: ScreenRect,
+        cx: &mut Context<Self>,
+    ) {
+        self.pin_drag = None;
+        if items.is_empty() || self.popover_handle.is_none() {
+            return;
+        }
+        if matches!(self.popover, PopoverMode::OverflowApps { .. }) {
+            self.hide_popover(cx);
+            return;
+        }
+        let _ = self.hover_ctrl.dismiss();
+        self.stash_preview_thumbnails();
+        self.overflow_scroll = 0;
+        let has_scroll = items.len() > 10;
+        let rows = items.len().min(10);
+        let pw = 236.0f32;
+        let ph = (rows as f32 * 32.0 + if has_scroll { 40.0 } else { 22.0 }).clamp(56.0, 362.0);
+        let pop_rect = compute_popover_rect(
+            self.screen.bounds,
+            self.base_bar_rect,
+            self.settings.position,
+            anchor_local,
+            pw,
+            ph,
+        );
+        self.popover = PopoverMode::OverflowApps {
+            items,
             anchor_local,
         };
         self.show_popover_at(pop_rect, cx);
@@ -692,7 +1065,7 @@ impl DeskbarModel {
         let ph = (rows as f32 * 30.0 + 44.0).clamp(136.0, 260.0);
         let pop_rect = compute_popover_rect(
             self.screen.bounds,
-            self.bar_rect,
+            self.base_bar_rect,
             self.settings.position,
             target.anchor_local,
             pw,
@@ -711,10 +1084,17 @@ impl DeskbarModel {
         self.stash_preview_thumbnails();
         let stale = std::mem::take(&mut self.stale_preview_images);
         self.reset_menu_navigation();
+        self.overflow_scroll = 0;
         self.popover = PopoverMode::Hidden;
         self.popover_rect = None;
         self.manual_preview_lock = false;
         if let Some(pop_handle) = self.popover_handle {
+            // Hide BEFORE clearing focusability so Haiku Desktop::HideWindow restores
+            // keyboard focus to the user's previously active application (M-NEW-1).
+            self.platform.set_window_visible(pop_handle, false);
+            if self.popover_focusable && bridge::set_popover_focusable(false) {
+                self.popover_focusable = false;
+            }
             if !stale.is_empty() {
                 // Release GPU atlas thumbnails immediately on popover hide instead of
                 // retaining them until the next popover open.
@@ -726,7 +1106,6 @@ impl DeskbarModel {
                     });
                 });
             }
-            self.platform.set_window_visible(pop_handle, false);
         }
         cx.notify();
     }
@@ -743,6 +1122,16 @@ impl DeskbarModel {
                 app.binary_name()
             );
         }
+    }
+
+    pub fn launch_new_window(&mut self, path: &str, sig: &str, cx: &mut Context<Self>) {
+        if !path.is_empty() {
+            let _ = bridge::launch_path(path);
+        } else if !sig.is_empty() {
+            let _ = bridge::launch_signature(sig);
+        }
+        let _ = self.hover_ctrl.dismiss();
+        self.hide_popover(cx);
     }
 
     pub fn activate_or_launch_app(
@@ -770,6 +1159,45 @@ impl DeskbarModel {
         self.hide_popover(cx);
     }
 
+    /// Smart left-click behavior for Deskbar app icons:
+    /// - 0 windows -> launch app
+    /// - 1 window -> minimize if already active & visible, else focus
+    /// - 2+ windows -> toggle locked live window preview picker
+    pub fn handle_app_click(&mut self, anchor: PreviewAnchor, cx: &mut Context<Self>) {
+        if anchor.team_ids.is_empty() {
+            self.launch_new_window(&anchor.path, &anchor.signature, cx);
+            return;
+        }
+        let wins = bridge::list_team_windows(&anchor.team_ids);
+        match decide_app_click_action(&wins) {
+            AppClickAction::LaunchNew => {
+                self.launch_new_window(&anchor.path, &anchor.signature, cx);
+            }
+            AppClickAction::FocusWindow { token, workspaces } => {
+                bridge::focus_window(token, workspaces);
+                let _ = self.hover_ctrl.dismiss();
+                self.hide_popover(cx);
+            }
+            AppClickAction::MinimizeWindow { token } => {
+                bridge::minimize_window(token);
+                let _ = self.hover_ctrl.dismiss();
+                self.hide_popover(cx);
+            }
+            AppClickAction::ToggleWindowPicker => {
+                let same_locked = self.manual_preview_lock
+                    && self.is_same_preview_app(&anchor.signature, &anchor.path);
+                if same_locked {
+                    let _ = self.hover_ctrl.dismiss();
+                    self.hide_popover(cx);
+                } else {
+                    self.manual_preview_lock = true;
+                    self.hover_ctrl.force_open(anchor.clone());
+                    self.open_preview_popover(anchor, cx);
+                }
+            }
+        }
+    }
+
     pub fn handle_dropped_paths(&mut self, cx: &mut Context<Self>) {
         let Some(bar_handle) = self.bar_handle else {
             return;
@@ -778,6 +1206,44 @@ impl DeskbarModel {
         if paths.is_empty() {
             return;
         }
+        let drop_target = self
+            .platform
+            .query_mouse_screen(bar_handle)
+            .and_then(|(mx, my, _)| {
+                let lx = mx - self.bar_rect.x;
+                let ly = my - self.bar_rect.y;
+                self.drop_targets
+                    .iter()
+                    .find(|t| rect_contains(t.rect_local, lx, ly))
+                    .cloned()
+            });
+
+        if let Some(target) = drop_target {
+            let mut open_paths = Vec::new();
+            for raw_path in paths.into_iter().take(MAX_DROPPED_PATHS_PER_BATCH) {
+                let p = Path::new(&raw_path);
+                if !p.is_absolute() {
+                    continue;
+                }
+                let Ok(canon) = std::fs::canonicalize(p) else {
+                    continue;
+                };
+                if !canon.is_file() && !canon.is_dir() {
+                    continue;
+                }
+                if let Some(s) = canon.to_str()
+                    && s.len() <= 1024
+                    && !s.chars().any(is_unsafe_ui_char)
+                {
+                    open_paths.push(s.to_string());
+                }
+            }
+            if !open_paths.is_empty() {
+                let _ = bridge::launch_with_files(&target.path, &target.signature, &open_paths);
+            }
+            return;
+        }
+
         let mut added = false;
         for raw_path in paths.into_iter().take(MAX_DROPPED_PATHS_PER_BATCH) {
             let p = Path::new(&raw_path);
@@ -828,6 +1294,18 @@ impl DeskbarModel {
                 });
             });
         }
+        if self.stale_bar_images.len() >= 16
+            && let Some(bar_handle) = self.bar_handle
+        {
+            let stale = std::mem::take(&mut self.stale_bar_images);
+            cx.defer(move |cx| {
+                let _ = cx.update_window(bar_handle, |_, window, _| {
+                    for img in stale {
+                        let _ = window.drop_image(img);
+                    }
+                });
+            });
+        }
 
         // 2. Drain coalesced BDeskbar IPC commands
         while let Some(cmd) = bridge::poll_deskbar_ipc_command() {
@@ -843,12 +1321,10 @@ impl DeskbarModel {
                     self.set_always_on_top(on_top, cx);
                 }
                 DeskbarIpcCommand::AutoRaise(v) => {
-                    self.settings.auto_raise = v;
-                    self.save_settings();
+                    self.set_auto_raise(v, cx);
                 }
                 DeskbarIpcCommand::AutoHide(v) => {
-                    self.settings.auto_hide = v;
-                    self.save_settings();
+                    self.set_auto_hide(v, cx);
                 }
                 DeskbarIpcCommand::ReloadSettings => {
                     self.reload_settings_from_disk(cx);
@@ -861,12 +1337,19 @@ impl DeskbarModel {
             }
         }
 
-        // 3. Global pointer evaluation (ONLY while popover open or hover pending)
+        // 3. Global pointer evaluation (popover/hover tracking + Auto-Hide / Auto-Raise)
         let pointer_active = self.is_popover_open() || self.hover_ctrl.is_busy();
+        let edge_active =
+            self.settings.auto_hide || (!self.settings.always_on_top && self.settings.auto_raise);
+        let screen_mouse = if pointer_active || edge_active {
+            self.bar_handle
+                .and_then(|h| self.platform.query_mouse_screen(h))
+        } else {
+            None
+        };
+
         if pointer_active {
-            if let Some(bar_handle) = self.bar_handle
-                && let Some((mx, my, buttons)) = self.platform.query_mouse_screen(bar_handle)
-            {
+            if let Some((mx, my, buttons)) = screen_mouse {
                 let prev_buttons = self.last_mouse_buttons;
                 self.last_mouse_buttons = buttons;
                 let preview_anchor = if self.manual_preview_lock {
@@ -911,20 +1394,55 @@ impl DeskbarModel {
             self.last_mouse_buttons = 0;
         }
 
+        if edge_active {
+            let force_revealed = self.is_popover_open()
+                || self.hover_ctrl.is_busy()
+                || self.pin_drag.is_some();
+            let outcome = self.edge_ctrl.tick(
+                dt,
+                self.settings.auto_hide,
+                self.settings.auto_raise,
+                self.settings.always_on_top,
+                force_revealed,
+                screen_mouse.map(|(mx, my, _)| (mx, my)),
+                self.base_bar_rect,
+                self.screen.bounds,
+                self.settings.position,
+            );
+            if outcome.frame_changed {
+                let target = compute_auto_hide_frame(
+                    self.base_bar_rect,
+                    self.screen.bounds,
+                    self.settings.position,
+                    self.edge_ctrl.reveal_eased(),
+                );
+                let _ = self.apply_bar_window_rect(target);
+            }
+            if outcome.raise_bar {
+                bridge::raise_deskbar_window();
+            }
+        }
+
         // 4. Advance Concept C roll-over preview debounce / close grace
         match self.hover_ctrl.tick(dt) {
             HoverTransition::Open(anchor) => {
                 if self.settings.show_window_previews
                     && !matches!(
                         self.popover,
-                        PopoverMode::RenkuMenu { .. } | PopoverMode::AppContext(_)
+                        PopoverMode::RenkuMenu { .. }
+                            | PopoverMode::AppContext(_)
+                            | PopoverMode::ClockContext
+                            | PopoverMode::OverflowApps { .. }
                     )
                 {
                     self.open_preview_popover(anchor, cx);
                 }
             }
             HoverTransition::Close => {
-                if matches!(self.popover, PopoverMode::WindowPreview(_)) {
+                if matches!(
+                    self.popover,
+                    PopoverMode::WindowPreview(_) | PopoverMode::AppTooltip { .. }
+                ) {
                     self.hide_popover(cx);
                 }
             }
@@ -934,7 +1452,7 @@ impl DeskbarModel {
         // 5. Continuous live preview refresh (ONLY active while a preview popover is visible)
         let preview_dirty = self.tick_live_previews(now);
 
-        // 6. Event-driven OS watcher updates + screen changes + native replicants + zero-IPC clock
+        // 6. Event-driven OS watcher updates + screen changes + native replicants + workspaces + clock
         bridge::check_slide_hide_watchdog();
         let ev = bridge::take_watcher_events();
         let mut bar_dirty = false;
@@ -957,10 +1475,16 @@ impl DeskbarModel {
             if self.refresh_teams() {
                 bar_dirty = true;
             }
+            if self.refresh_workspaces() {
+                bar_dirty = true;
+            }
         }
         if now.duration_since(self.last_clock_refresh) >= Duration::from_secs(1) {
             self.last_clock_refresh = now;
             if self.refresh_screen_if_changed(cx) {
+                bar_dirty = true;
+            }
+            if self.refresh_workspaces() {
                 bar_dirty = true;
             }
             if self.refresh_clock_only() {
@@ -977,10 +1501,14 @@ impl DeskbarModel {
             });
         }
 
-        if matches!(self.popover, PopoverMode::WindowPreview(_)) {
+        if self.edge_ctrl.is_animating() {
+            16u64
+        } else if matches!(self.popover, PopoverMode::WindowPreview(_)) {
             33u64
         } else if self.is_popover_open() || self.hover_ctrl.is_busy() {
             40u64
+        } else if edge_active {
+            120u64
         } else {
             250u64
         }

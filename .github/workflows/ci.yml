@@ -50,34 +50,44 @@ jobs:
       - name: Validate SPDX headers, safety pragmas, packaging, and .catkeys
         run: |
           set -euo pipefail
-          for f in $(git ls-files | grep -E '\.(rs|cpp|c|h|sh|py)$'); do
+          while IFS= read -r f; do
             head -n 5 "$f" | grep -q 'SPDX-License-Identifier' || { echo "Missing SPDX: $f"; exit 1; }
-          done
-          for f in \
-            src/bin/renku_deskbar/main.rs \
-            src/bin/renku_deskbar_prefs/main.rs \
-            src/autostart.rs \
-            src/position.rs \
-            src/pinned.rs \
-            src/preview.rs \
-            src/menu.rs \
-            src/icons.rs \
-            src/i18n.rs \
-            src/instance.rs \
-            src/live_preview.rs \
-            src/replicants.rs; do
+          done < <(git ls-files | grep -E '\.(rs|cpp|c|h|sh|py)$')
+          for f in src/*.rs src/bin/renku_deskbar/main.rs src/bin/renku_deskbar_prefs/main.rs; do
+            case "$f" in
+              src/lib.rs|src/bridge.rs) continue ;;
+            esac
             grep -q '^#!\[forbid(unsafe_code)\]' "$f" || { echo "Missing forbid(unsafe_code): $f"; exit 1; }
           done
           bash -n scripts/build-hpkg.sh
+          python3 scripts/embed-rdef.py --self-test
           test -f packaging/PackageInfo.in
           test -f packaging/RenkuDeskbar.rdef
           test -f packaging/RenkuDeskbarPrefs.rdef
           grep -q 'application/x-vnd.RenkuOS-Deskbar' packaging/RenkuDeskbar.rdef
           grep -q 'application/x-vnd.RenkuOS-DeskbarPrefs' packaging/RenkuDeskbarPrefs.rdef
-          for f in data/locale/catalogs/*.catkeys; do
-            echo "Checking $f"
-            head -n 1 "$f" | grep -q "x-vnd.RenkuOS-Deskbar"
-          done
+          python3 - << 'PY'
+          import pathlib, sys
+          catalogs = sorted(pathlib.Path("data/locale/catalogs").glob("*.catkeys"))
+          assert len(catalogs) == 5, f"expected 5 catalogs, found {len(catalogs)}"
+          keys_by_loc = {}
+          for path in catalogs:
+              lines = path.read_text(encoding="utf-8").splitlines()
+              assert lines and "x-vnd.RenkuOS-Deskbar" in lines[0], f"{path}: bad header"
+              seen = set()
+              for lineno, line in enumerate(lines[1:], start=2):
+                  assert line.strip() != "", f"{path}:{lineno}: blank line breaks PlainTextCatalog"
+                  parts = line.split("\t")
+                  assert len(parts) == 4, f"{path}:{lineno}: expected 4 tab-separated columns"
+                  key = parts[0]
+                  assert key not in seen, f"{path}:{lineno}: duplicate key {key!r}"
+                  seen.add(key)
+              keys_by_loc[path.name] = seen
+          en_keys = keys_by_loc["en.catkeys"]
+          for name, keys in keys_by_loc.items():
+              assert keys == en_keys, f"{name}: key mismatch diff={en_keys ^ keys}"
+          print(f"[OK] Validated {len(catalogs)} catalogs ({len(en_keys)} keys each, zero blank lines)")
+          PY
 
   package-renku-x86_64:
     name: Cross-Build & Package RenkuOS x86_64 .hpkg

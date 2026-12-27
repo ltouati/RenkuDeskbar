@@ -20,7 +20,7 @@ pub const HAIKU_GOLD_HEX: u32 = 0xFFCB00;
 pub const RENKU_BLUE_HEX: u32 = 0x336698;
 pub const RUBY_BADGE_HEX: u32 = 0xE5534B;
 pub const DRAG_THRESHOLD_PX: f32 = 10.0;
-pub const MENU_PANE_WIDTH: f32 = 302.0;
+pub const MENU_PANE_WIDTH: f32 = 358.0;
 pub const VISIBLE_MENU_ROOT_ROWS: usize = 11;
 pub const VISIBLE_MENU_FOLDER_ROWS: usize = 10;
 pub const MAX_APP_ICON_CACHE: usize = 256;
@@ -44,6 +44,7 @@ pub struct Palette {
     pub card_tab_inactive_bg: u32,
     pub card_tab_inactive_fg: u32,
     pub footer_sep: u32,
+    pub pin_badge_fg: u32,
 }
 
 impl Palette {
@@ -67,6 +68,7 @@ impl Palette {
                 card_tab_inactive_bg: 0x303846,
                 card_tab_inactive_fg: 0xE6ECF4,
                 footer_sep: 0x343E4E,
+                pin_badge_fg: 0x7EB4E8,
             }
         } else {
             Self {
@@ -87,6 +89,7 @@ impl Palette {
                 card_tab_inactive_bg: 0xD8E1EB,
                 card_tab_inactive_fg: 0x1E2836,
                 footer_sep: 0xC6D2DF,
+                pin_badge_fg: 0x1F4B7A,
             }
         }
     }
@@ -272,6 +275,16 @@ pub struct PreviewWindowCard {
 pub struct PreviewContent {
     pub anchor: PreviewAnchor,
     pub windows: Vec<PreviewWindowCard>,
+    pub page: usize,
+    pub current_ws: i32,
+    pub workspace_count: i32,
+}
+
+#[derive(Clone)]
+pub struct AppDropTarget {
+    pub rect_local: ScreenRect,
+    pub path: String,
+    pub signature: String,
 }
 
 #[derive(Clone)]
@@ -291,11 +304,20 @@ pub struct ContextMenuTarget {
 pub enum PopoverMode {
     Hidden,
     WindowPreview(PreviewContent),
+    AppTooltip {
+        name: String,
+        anchor_local: ScreenRect,
+    },
     RenkuMenu {
         section: MenuSection,
         anchor_local: ScreenRect,
     },
     AppContext(ContextMenuTarget),
+    ClockContext,
+    OverflowApps {
+        items: Vec<renku_deskbar::pinned::RunningAppEntry>,
+        anchor_local: ScreenRect,
+    },
 }
 
 /// Lightweight prepared menu row containing only visible-slice display fields
@@ -308,6 +330,7 @@ pub struct PreparedMenuRow {
     pub child_count: usize,
     pub icon: Option<Arc<RenderImage>>,
     pub is_pinned: bool,
+    pub pinnable: bool,
 }
 
 pub struct PreparedMenuPane {
@@ -334,11 +357,15 @@ pub struct MenuPaneLabels {
     pub pin_short: String,
     pub unpin_short: String,
     pub empty_folder: String,
+    pub empty_recent: String,
+    pub no_results: String,
 }
 
 pub fn parse_open_menu_arg(arg: &str) -> Option<(MenuSection, Vec<String>)> {
     if arg == "--open-menu" || arg == "--open-menu=applications" {
         Some((MenuSection::Applications, Vec::new()))
+    } else if arg == "--open-menu=recent" {
+        Some((MenuSection::Recent, Vec::new()))
     } else if arg == "--open-menu=position" {
         Some((MenuSection::Position, Vec::new()))
     } else if arg == "--open-menu=preferences" {
@@ -363,5 +390,7 @@ pub struct PinDragState {
     pub over_idx: usize,
     pub path: String,
     pub signature: String,
+    pub display_name: String,
     pub team_ids: Vec<i32>,
+    pub anchor_local: ScreenRect,
 }
