@@ -16,20 +16,26 @@ use crate::types::{
 };
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    App, Context, Entity, FocusHandle, ImageSource, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, ParentElement, Render, RenderImage, ScrollDelta, ScrollEvent, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Window, div, img, px, rgb, rgba,
+    App, Context, ElementId, Entity, FocusHandle, ImageSource, InteractiveElement, IntoElement,
+    KeyDownEvent, MouseButton, ParentElement, Render, RenderImage, ScrollDelta, ScrollEvent,
+    SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div, img, px, rgb,
+    rgba,
 };
 use renku_deskbar::bridge;
+use renku_deskbar::deskbar_anim::{
+    DESKBAR_HIGHLIGHT_MS, DESKBAR_TOGGLE_MS, unique_window_token_id,
+};
 use renku_deskbar::icons::{DeskbarIcon, deskbar_icon_image};
+use renku_kit::animation::{AnimColor, Motion, RenkuAnimateExt, ms};
+use std::collections::HashMap;
 use renku_deskbar::menu::{
     MENU_SLIDE_DURATION_SECS, MenuSection, eval_menu_slide, is_unsafe_ui_char,
 };
 use renku_deskbar::pinned::{PinnedApp, RunningAppEntry};
 use renku_deskbar::position::{DeskbarPosition, ScreenRect};
 use renku_deskbar::preview::{
-    MAX_PREVIEW_CARDS, PREVIEW_CARD_GAP, PREVIEW_CARD_H, PREVIEW_CARD_W, PREVIEW_PADDING,
-    PreviewAnchor, eval_popover_open_anim, preview_page_count, preview_page_slice, truncate_title,
+    PREVIEW_CARD_GAP, PREVIEW_CARD_H, PREVIEW_CARD_W, PREVIEW_PADDING, PreviewAnchor,
+    eval_popover_open_anim, preview_page_count, preview_page_slice, truncate_title,
     window_workspace_badge,
 };
 use std::sync::Arc;
@@ -126,9 +132,10 @@ impl PopoverView {
                     .child(SharedString::from(tr_empty)),
             );
         } else {
-            for (rel_idx, wcard) in content.windows[page_range].iter().enumerate() {
-                let idx = cur_page * MAX_PREVIEW_CARDS + rel_idx;
+            let mut seen_tokens: HashMap<u32, usize> = HashMap::new();
+            for wcard in &content.windows[page_range] {
                 let tok = wcard.info.token;
+                let tok_id = unique_window_token_id(&mut seen_tokens, tok);
                 let ws_mask = wcard.info.workspaces;
                 let is_active = wcard.info.is_active;
                 let is_minimized = wcard.info.is_minimized;
@@ -234,7 +241,7 @@ impl PopoverView {
 
                 titlebar = titlebar.child(
                     div()
-                        .id(("db-prev-close", idx))
+                        .id(("db-prev-close", tok_id))
                         .cursor_pointer()
                         .w(px(16.0))
                         .h(px(16.0))
@@ -260,19 +267,20 @@ impl PopoverView {
                         ),
                 );
 
+                let card_border_col = if is_active {
+                    HAIKU_GOLD_HEX
+                } else {
+                    p.card_border
+                };
                 let card = div()
-                    .id(("db-prev-card", idx))
+                    .id(("db-prev-card", tok_id))
                     .cursor_pointer()
                     .w(px(PREVIEW_CARD_W))
                     .h(px(PREVIEW_CARD_H))
                     .rounded(px(7.0))
                     .bg(rgb(p.card_bg))
                     .border_1()
-                    .border_color(rgb(if is_active {
-                        HAIKU_GOLD_HEX
-                    } else {
-                        p.card_border
-                    }))
+                    .border_color(rgb(card_border_col))
                     .overflow_hidden()
                     .flex()
                     .flex_col()
@@ -287,8 +295,17 @@ impl PopoverView {
                             });
                         }
                     })
-                    .child(titlebar)
-                    .child(thumb_wrap);
+                    .child(titlebar.animate_bg(
+                        ("db-prev-tab-bg", tok_id),
+                        tab_bg,
+                        Motion::ease_out(ms(DESKBAR_HIGHLIGHT_MS)),
+                    ))
+                    .child(thumb_wrap)
+                    .animate_border_color(
+                        ("db-prev-card-border", tok_id),
+                        card_border_col,
+                        Motion::ease_out(ms(DESKBAR_HIGHLIGHT_MS)),
+                    );
 
                 cards_row = cards_row.child(card);
             }
@@ -999,6 +1016,11 @@ impl PopoverView {
 
         let make_tab = |id: &'static str, label: String, tab: MenuSection| {
             let active = section == tab;
+            let tab_bg = if active {
+                rgb_alpha(RENKU_BLUE_HEX, 0.92)
+            } else {
+                p.btn_hover_rgba
+            };
             let m = self.model.clone();
             div()
                 .id(id)
@@ -1007,11 +1029,7 @@ impl PopoverView {
                 .h(px(26.0))
                 .px(px(7.0))
                 .rounded(px(5.0))
-                .bg(if active {
-                    rgba(rgb_alpha(RENKU_BLUE_HEX, 0.92))
-                } else {
-                    rgba(p.btn_hover_rgba)
-                })
+                .bg(rgba(tab_bg))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -1030,6 +1048,11 @@ impl PopoverView {
                     });
                 })
                 .child(SharedString::from(label))
+                .animate_bg(
+                    (ElementId::from(id), "bg"),
+                    AnimColor::rgba(tab_bg),
+                    Motion::ease_out(ms(DESKBAR_HIGHLIGHT_MS)),
+                )
         };
 
         let tabs = div()
@@ -1200,6 +1223,7 @@ impl PopoverView {
 
             let make_toggle =
                 |id: &'static str, label: String, checked: bool, on_click: Box<dyn Fn(&mut App)>| {
+                    let track_col = if checked { RENKU_BLUE_HEX } else { p.dim_icon };
                     div()
                         .id(id)
                         .cursor_pointer()
@@ -1227,17 +1251,26 @@ impl PopoverView {
                                 .w(px(30.0))
                                 .h(px(16.0))
                                 .rounded(px(8.0))
-                                .bg(rgb(if checked { RENKU_BLUE_HEX } else { p.dim_icon }))
+                                .bg(rgb(track_col))
                                 .flex()
                                 .items_center()
                                 .px(px(2.0))
-                                .when(checked, |d| d.justify_end())
                                 .child(
                                     div()
                                         .w(px(12.0))
                                         .h(px(12.0))
                                         .rounded(px(6.0))
-                                        .bg(rgb(0xFFFFFF)),
+                                        .bg(rgb(0xFFFFFF))
+                                        .animated(
+                                            (ElementId::from(id), "knob"),
+                                            Motion::snappy(),
+                                        )
+                                        .offset_x(if checked { 14.0 } else { 0.0 }),
+                                )
+                                .animate_bg(
+                                    (ElementId::from(id), "track"),
+                                    track_col,
+                                    Motion::ease_out(ms(DESKBAR_TOGGLE_MS)),
                                 ),
                         )
                 };
@@ -2001,12 +2034,13 @@ impl Render for PopoverView {
             let _ = window.drop_image(img);
         }
 
-        let (mode, bar_pos, open_elapsed) = {
+        let (mode, bar_pos, open_elapsed, popover_bg) = {
             let st = self.model.read(cx);
             (
                 st.popover.clone(),
                 st.settings.position,
                 st.popover_opened_at.elapsed().as_secs_f32(),
+                st.palette().popover_bg,
             )
         };
 
@@ -2022,7 +2056,7 @@ impl Render for PopoverView {
         }
 
         let is_hidden = matches!(mode, PopoverMode::Hidden);
-        let open_pose = if is_hidden {
+        let open_pose = if is_hidden || cx.reduce_motion() {
             eval_popover_open_anim(1.0, bar_pos)
         } else {
             let pose = eval_popover_open_anim(open_elapsed, bar_pos);
@@ -2066,6 +2100,7 @@ impl Render for PopoverView {
             .id("db-popover-root")
             .track_focus(&self.focus_handle)
             .size_full()
+            .when(!is_hidden, |d| d.bg(rgb(popover_bg)))
             .overflow_hidden()
             .on_key_down(move |ev: &KeyDownEvent, _, cx| {
                 let key = ev.keystroke.key.as_str();

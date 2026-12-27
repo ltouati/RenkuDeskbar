@@ -14,12 +14,18 @@ use crate::types::{
 };
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    Context, Entity, FocusHandle, ImageSource, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent, ParentElement, Render, RenderImage, ScrollDelta, ScrollEvent,
-    SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div, img, px, rgb,
-    rgba,
+    Context, ElementId, Entity, FocusHandle, ImageSource, InteractiveElement, IntoElement,
+    MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Render, RenderImage, ScrollDelta,
+    ScrollEvent, SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div, img,
+    px, rgb, rgba,
+};
+use renku_deskbar::deskbar_anim::{
+    DESKBAR_HIGHLIGHT_MS, apply_bounce_offset, launch_bounce_timeline, transparent_matching,
+    unique_anim_key,
 };
 use renku_deskbar::icons::{DeskbarIcon, deskbar_icon_image};
+use renku_kit::animation::{AnimColor, Motion, RenkuAnimateExt, ms};
+use std::collections::HashMap;
 use renku_deskbar::pinned::{PinnedSlot, RunningAppEntry};
 use renku_deskbar::position::{
     DensityMetrics, DeskbarDensity, DeskbarPosition, ScreenRect, vertical_pin_tile_width,
@@ -118,14 +124,17 @@ impl DeskbarView {
             };
             let ws_current = st.workspace_current;
             let ws_count = st.workspace_count;
-            let pinned_items: Vec<(usize, PinnedSlot, Option<Arc<RenderImage>>)> = st
+            let pinned_items: Vec<(usize, PinnedSlot, Option<Arc<RenderImage>>, u64)> = st
                 .pinned_slots
                 .clone()
                 .into_iter()
                 .enumerate()
                 .map(|(i, slot)| {
                     let ic = st.icon_for(&slot.app.path, &slot.app.signature);
-                    (i, slot, ic)
+                    let bounce_gen = st
+                        .launch_bounces
+                        .generation_for(&slot.app.signature, &slot.app.path);
+                    (i, slot, ic, bounce_gen)
                 })
                 .collect();
             let running_items: Vec<(usize, RunningAppEntry, Option<Arc<RenderImage>>)> = st
@@ -320,6 +329,11 @@ impl DeskbarView {
             });
 
         // LEFT: RenkuOS Leaf Menu + Spotlight + Mission Control + Workspace Pill
+        let menu_btn_bg = if menu_open {
+            p.btn_active_rgba
+        } else {
+            transparent_matching(p.btn_active_rgba)
+        };
         let mut left_cluster = div()
             .flex()
             .flex_row()
@@ -334,11 +348,7 @@ impl DeskbarView {
                     .h(px(dm.btn_size))
                     .px(px(9.0))
                     .rounded(px(6.0))
-                    .bg(rgba(if menu_open {
-                        p.btn_active_rgba
-                    } else {
-                        0x0000_0000
-                    }))
+                    .bg(rgba(menu_btn_bg))
                     .hover(|s| s.bg(rgba(p.btn_hover_rgba)))
                     .flex()
                     .flex_row()
@@ -367,6 +377,11 @@ impl DeskbarView {
                             .text_color(rgb(p.text))
                             .whitespace_nowrap()
                             .child("RenkuOS"),
+                    )
+                    .animate_bg(
+                        "db-renku-menu-btn-bg",
+                        AnimColor::rgba(menu_btn_bg),
+                        Motion::ease_out(ms(DESKBAR_HIGHLIGHT_MS)),
                     ),
             )
             .child(
@@ -491,6 +506,7 @@ impl DeskbarView {
         // CENTER: Pinned Apps Strip + Divider + Unpinned Running App Pills (+ Overflow Pill)
         let mut center = div()
             .flex_1()
+            .h_full()
             .min_w_0()
             .flex()
             .flex_row()
@@ -500,7 +516,20 @@ impl DeskbarView {
 
         let pin_base_x = left_cluster_w;
         let tile_y = ((bar_h - dm.pin_tile_h) * 0.5).max(2.0);
-        for (idx, slot, icon_opt) in pinned_items {
+        let bounce_tl = launch_bounce_timeline(pos, dm);
+        let mut seen_pin_keys: HashMap<String, usize> = HashMap::with_capacity(total_pins);
+        for (idx, slot, icon_opt, bounce_gen) in pinned_items {
+            let app_key = SharedString::from(unique_anim_key(
+                &mut seen_pin_keys,
+                &slot.app.signature,
+                &slot.app.path,
+                &format!("pin:{idx}"),
+            ));
+            let tile_bg = if slot.active {
+                p.btn_active_rgba
+            } else {
+                transparent_matching(p.btn_active_rgba)
+            };
             let icon_x = pin_base_x + (idx as f32) * pin_stride;
             let anchor_rect = ScreenRect::new(icon_x, tile_y, dm.pin_tile_w, dm.pin_tile_h);
             next_drop_targets.push(AppDropTarget {
@@ -518,17 +547,13 @@ impl DeskbarView {
             let slot_for_hover = slot.clone();
 
             let mut tile = div()
-                .id(("db-pin-h", idx))
+                .id((ElementId::from("db-pin-h"), app_key.clone()))
                 .cursor_pointer()
                 .relative()
                 .w(px(dm.pin_tile_w))
                 .h(px(dm.pin_tile_h))
                 .rounded(px(7.0))
-                .bg(rgba(if slot.active {
-                    p.btn_active_rgba
-                } else {
-                    0x0000_0000
-                }))
+                .bg(rgba(tile_bg))
                 .when(is_drag_target, |d| {
                     d.border_1().border_color(rgb(HAIKU_GOLD_HEX))
                 })
@@ -659,18 +684,24 @@ impl DeskbarView {
                     }
                 });
 
-            if let Some(ic) = icon_opt {
-                tile = tile.child(
+            let icon_wrap = if let Some(ic) = icon_opt {
+                div().child(
                     img(ImageSource::Render(ic))
                         .w(px(dm.pin_icon))
                         .h(px(dm.pin_icon)),
-                );
+                )
             } else {
-                tile = tile.child(render_app_fallback_badge(
+                div().child(render_app_fallback_badge(
                     &slot.app.display_name,
                     dm.pin_icon,
-                ));
-            }
+                ))
+            };
+            tile = tile.child(icon_wrap.with_keyframes(
+                (ElementId::from("db-pin-bounce-h"), app_key.clone()),
+                bounce_gen,
+                bounce_tl.clone(),
+                apply_bounce_offset,
+            ));
 
             if slot.running {
                 let indicator_col = if slot.active {
@@ -683,13 +714,21 @@ impl DeskbarView {
                     div()
                         .absolute()
                         .bottom(px(1.5))
-                        .w(px(indicator_w))
                         .h(px(3.0))
                         .rounded(px(2.0))
-                        .bg(rgb(indicator_col)),
+                        .animated(
+                            (ElementId::from("db-pin-ind-h"), app_key.clone()),
+                            Motion::snappy(),
+                        )
+                        .width(indicator_w)
+                        .bg(indicator_col),
                 );
             }
-            center = center.child(tile);
+            center = center.child(tile.animate_bg(
+                (ElementId::from("db-pin-bg-h"), app_key),
+                AnimColor::rgba(tile_bg),
+                Motion::ease_out(ms(DESKBAR_HIGHLIGHT_MS)),
+            ));
         }
 
         if !running_items.is_empty() {
@@ -704,11 +743,33 @@ impl DeskbarView {
             let pill_y = ((bar_h - dm.pill_h) * 0.5).max(2.0);
             let mut overflow_entries: Vec<RunningAppEntry> = Vec::new();
 
+            let mut seen_run_keys: HashMap<String, usize> =
+                HashMap::with_capacity(visible_running_count);
             for (pos_idx, (idx, app, icon_opt)) in running_items.into_iter().enumerate() {
                 if pos_idx >= visible_running_count {
                     overflow_entries.push(app);
                     continue;
                 }
+                let fallback = match app.team_ids.first() {
+                    Some(&tid) => format!("team:{tid}"),
+                    None => format!("run:{idx}"),
+                };
+                let run_key = SharedString::from(unique_anim_key(
+                    &mut seen_run_keys,
+                    &app.signature,
+                    &app.path,
+                    &fallback,
+                ));
+                let pill_bg = if app.active {
+                    p.btn_active_rgba
+                } else {
+                    p.pill_bg_rgba
+                };
+                let pill_border = if app.active {
+                    rgb_alpha(HAIKU_GOLD_HEX, 0.92)
+                } else {
+                    p.pill_border_rgba
+                };
                 let pill_w = pill_widths[pos_idx];
                 let anchor_rect = ScreenRect::new(cursor_x, pill_y, pill_w, dm.pill_h);
                 cursor_x += pill_w + 4.0;
@@ -724,7 +785,7 @@ impl DeskbarView {
                 let app_hover = app.clone();
 
                 let mut pill = div()
-                    .id(("db-run-h", idx))
+                    .id((ElementId::from("db-run-h"), run_key.clone()))
                     .cursor_pointer()
                     .relative()
                     .w(px(pill_w))
@@ -732,17 +793,9 @@ impl DeskbarView {
                     .px(px(9.0))
                     .rounded(px(6.0))
                     .flex_shrink_0()
-                    .bg(rgba(if app.active {
-                        p.btn_active_rgba
-                    } else {
-                        p.pill_bg_rgba
-                    }))
+                    .bg(rgba(pill_bg))
                     .border_1()
-                    .border_color(if app.active {
-                        rgba(rgb_alpha(HAIKU_GOLD_HEX, 0.92))
-                    } else {
-                        rgba(p.pill_border_rgba)
-                    })
+                    .border_color(rgba(pill_border))
                     .hover(|s| s.bg(rgba(p.btn_hover_rgba)))
                     .flex()
                     .flex_row()
@@ -864,7 +917,14 @@ impl DeskbarView {
                         .text_color(rgb(p.text))
                         .child(SharedString::from(app.name)),
                 );
-                center = center.child(pill);
+                center = center.child(
+                    pill.animated(
+                        (ElementId::from("db-run-h-anim"), run_key),
+                        Motion::ease_out(ms(DESKBAR_HIGHLIGHT_MS)),
+                    )
+                    .bg(AnimColor::rgba(pill_bg))
+                    .border_color(AnimColor::rgba(pill_border)),
+                );
             }
 
             if !overflow_entries.is_empty() {
@@ -1046,7 +1106,7 @@ impl DeskbarView {
             let ws_count = st.workspace_count;
             let vert_scroll = st.vert_running_scroll;
             let pin_limit = if expanded { usize::MAX } else { 4 };
-            let pinned_items: Vec<(usize, PinnedSlot, Option<Arc<RenderImage>>)> = st
+            let pinned_items: Vec<(usize, PinnedSlot, Option<Arc<RenderImage>>, u64)> = st
                 .pinned_slots
                 .clone()
                 .into_iter()
@@ -1054,7 +1114,10 @@ impl DeskbarView {
                 .enumerate()
                 .map(|(i, slot)| {
                     let ic = st.icon_for(&slot.app.path, &slot.app.signature);
-                    (i, slot, ic)
+                    let bounce_gen = st
+                        .launch_bounces
+                        .generation_for(&slot.app.signature, &slot.app.path);
+                    (i, slot, ic, bounce_gen)
                 })
                 .collect();
             let running_items: Vec<(usize, RunningAppEntry, Option<Arc<RenderImage>>)> = if expanded
@@ -1208,6 +1271,11 @@ impl DeskbarView {
             );
         }
 
+        let v_menu_bg = if menu_open {
+            p.btn_active_rgba
+        } else {
+            transparent_matching(p.btn_active_rgba)
+        };
         let header = div()
             .w_full()
             .h(px(VERTICAL_HEADER_HEIGHT))
@@ -1223,11 +1291,7 @@ impl DeskbarView {
                     .h(px(30.0))
                     .px(px(6.0))
                     .rounded(px(6.0))
-                    .bg(rgba(if menu_open {
-                        p.btn_active_rgba
-                    } else {
-                        0x0000_0000
-                    }))
+                    .bg(rgba(v_menu_bg))
                     .hover(|s| s.bg(rgba(p.btn_hover_rgba)))
                     .flex()
                     .flex_row()
@@ -1256,6 +1320,11 @@ impl DeskbarView {
                             .text_color(rgb(p.text))
                             .whitespace_nowrap()
                             .child("RenkuOS"),
+                    )
+                    .animate_bg(
+                        "db-v-menu-btn-bg",
+                        AnimColor::rgba(v_menu_bg),
+                        Motion::ease_out(ms(DESKBAR_HIGHLIGHT_MS)),
                     ),
             )
             .child(hdr_tools);
@@ -1369,7 +1438,20 @@ impl DeskbarView {
             .flex_wrap()
             .gap(px(4.0));
 
-        for (idx, slot, icon_opt) in pinned_items {
+        let bounce_tl = launch_bounce_timeline(pos, dm);
+        let mut seen_pin_keys: HashMap<String, usize> = HashMap::with_capacity(total_pins);
+        for (idx, slot, icon_opt, bounce_gen) in pinned_items {
+            let app_key = SharedString::from(unique_anim_key(
+                &mut seen_pin_keys,
+                &slot.app.signature,
+                &slot.app.path,
+                &format!("pin:{idx}"),
+            ));
+            let tile_bg = if slot.active {
+                p.btn_active_rgba
+            } else {
+                transparent_matching(p.btn_active_rgba)
+            };
             let row = idx / 4;
             let col = idx % 4;
             let tile_x = 8.0 + (col as f32) * (v_tile_w + 4.0);
@@ -1388,17 +1470,13 @@ impl DeskbarView {
             let slot_hover = slot.clone();
 
             let mut tile = div()
-                .id(("db-pin-v", idx))
+                .id((ElementId::from("db-pin-v"), app_key.clone()))
                 .cursor_pointer()
                 .relative()
                 .w(px(v_tile_w))
                 .h(px(v_tile_h))
                 .rounded(px(7.0))
-                .bg(rgba(if slot.active {
-                    p.btn_active_rgba
-                } else {
-                    0x0000_0000
-                }))
+                .bg(rgba(tile_bg))
                 .hover(|s| s.bg(rgba(p.btn_hover_rgba)))
                 .flex()
                 .items_center()
@@ -1509,35 +1587,50 @@ impl DeskbarView {
                     }
                 });
 
-            if let Some(ic) = icon_opt {
-                tile = tile.child(
+            let icon_wrap = if let Some(ic) = icon_opt {
+                div().child(
                     img(ImageSource::Render(ic))
                         .w(px(v_pin_icon))
                         .h(px(v_pin_icon)),
-                );
+                )
             } else {
-                tile = tile.child(render_app_fallback_badge(
+                div().child(render_app_fallback_badge(
                     &slot.app.display_name,
                     v_pin_icon,
-                ));
-            }
+                ))
+            };
+            tile = tile.child(icon_wrap.with_keyframes(
+                (ElementId::from("db-pin-bounce-v"), app_key.clone()),
+                bounce_gen,
+                bounce_tl.clone(),
+                apply_bounce_offset,
+            ));
             if slot.running {
                 let col = if slot.active {
                     HAIKU_GOLD_HEX
                 } else {
                     RENKU_BLUE_HEX
                 };
+                let ind_w = if slot.active { 14.0 } else { 7.0 };
                 tile = tile.child(
                     div()
                         .absolute()
                         .bottom(px(2.0))
-                        .w(px(if slot.active { 14.0 } else { 7.0 }))
                         .h(px(3.0))
                         .rounded(px(2.0))
-                        .bg(rgb(col)),
+                        .animated(
+                            (ElementId::from("db-pin-ind-v"), app_key.clone()),
+                            Motion::snappy(),
+                        )
+                        .width(ind_w)
+                        .bg(col),
                 );
             }
-            pin_grid = pin_grid.child(tile);
+            pin_grid = pin_grid.child(tile.animate_bg(
+                (ElementId::from("db-pin-bg-v"), app_key),
+                AnimColor::rgba(tile_bg),
+                Motion::ease_out(ms(DESKBAR_HIGHLIGHT_MS)),
+            ));
         }
 
         let total_running = running_items.len();
@@ -1596,12 +1689,33 @@ impl DeskbarView {
                 }
             });
 
+        let mut seen_run_keys: HashMap<String, usize> = HashMap::with_capacity(max_visible_rows);
         for (vis_idx, (idx, app, icon_opt)) in running_items
             .into_iter()
             .skip(clamped_scroll)
             .take(max_visible_rows)
             .enumerate()
         {
+            let fallback = match app.team_ids.first() {
+                Some(&tid) => format!("team:{tid}"),
+                None => format!("run:{idx}"),
+            };
+            let run_key = SharedString::from(unique_anim_key(
+                &mut seen_run_keys,
+                &app.signature,
+                &app.path,
+                &fallback,
+            ));
+            let row_bg = if app.active {
+                p.btn_active_rgba
+            } else {
+                p.pill_bg_rgba
+            };
+            let row_border = if app.active {
+                rgb_alpha(HAIKU_GOLD_HEX, 0.90)
+            } else {
+                p.pill_border_rgba
+            };
             let anchor_rect = ScreenRect::new(
                 6.0,
                 run_base_y + (vis_idx as f32) * row_stride,
@@ -1620,23 +1734,15 @@ impl DeskbarView {
             let app_hover = app.clone();
 
             let mut row = div()
-                .id(("db-run-v", idx))
+                .id((ElementId::from("db-run-v"), run_key.clone()))
                 .cursor_pointer()
                 .w_full()
                 .h(px(dm.pill_h))
                 .px(px(8.0))
                 .rounded(px(5.0))
-                .bg(rgba(if app.active {
-                    p.btn_active_rgba
-                } else {
-                    p.pill_bg_rgba
-                }))
+                .bg(rgba(row_bg))
                 .border_1()
-                .border_color(if app.active {
-                    rgba(rgb_alpha(HAIKU_GOLD_HEX, 0.90))
-                } else {
-                    rgba(p.pill_border_rgba)
-                })
+                .border_color(rgba(row_border))
                 .hover(|s| s.bg(rgba(p.btn_hover_rgba)))
                 .flex()
                 .flex_row()
@@ -1756,7 +1862,14 @@ impl DeskbarView {
                     .text_color(rgb(p.text))
                     .child(SharedString::from(app.name)),
             );
-            running_col = running_col.child(row);
+            running_col = running_col.child(
+                row.animated(
+                    (ElementId::from("db-run-v-anim"), run_key),
+                    Motion::ease_out(ms(DESKBAR_HIGHLIGHT_MS)),
+                )
+                .bg(AnimColor::rgba(row_bg))
+                .border_color(AnimColor::rgba(row_border)),
+            );
         }
 
         if max_scroll > 0 {

@@ -12,6 +12,7 @@ use crate::types::{
 use gpui::{AnyWindowHandle, AppContext, Context, RenderImage};
 use gpui_renku::RenkuPlatform;
 use renku_deskbar::bridge::{self, DeskbarIpcCommand, ScreenInfo, TrayStatus};
+use renku_deskbar::deskbar_anim::{LaunchBounceTracker, app_anim_key};
 use renku_deskbar::edge_visibility::{EdgeVisibilityController, compute_auto_hide_frame};
 use renku_deskbar::i18n::Catalog;
 use renku_deskbar::live_preview::{
@@ -92,6 +93,7 @@ pub struct DeskbarModel {
     pub manual_preview_lock: bool,
     pub popover: PopoverMode,
     pub pin_drag: Option<PinDragState>,
+    pub launch_bounces: LaunchBounceTracker,
     pub vert_running_scroll: usize,
     pub overflow_scroll: usize,
     pub drop_targets: Vec<AppDropTarget>,
@@ -107,11 +109,7 @@ impl DeskbarModel {
     }
 
     pub fn icon_for(&mut self, path: &str, signature: &str) -> Option<Arc<RenderImage>> {
-        let key = if !signature.is_empty() {
-            signature.to_ascii_lowercase()
-        } else {
-            path.to_string()
-        };
+        let key = app_anim_key(signature, path);
         if key.is_empty() {
             return None;
         }
@@ -607,11 +605,23 @@ impl DeskbarModel {
         }
     }
 
+    pub fn prune_launch_bounces(&mut self) {
+        let live: std::collections::HashSet<String> = self
+            .pinned_store
+            .apps()
+            .iter()
+            .map(|a| app_anim_key(&a.signature, &a.path))
+            .filter(|k| !k.is_empty())
+            .collect();
+        self.launch_bounces.prune_to_keys(&live);
+    }
+
     /// Persists pinned-app changes, refreshes running/pinned reconciliation,
     /// optionally dismisses any open popover, and notifies BOTH Deskbar and
     /// Popover views cleanly.
     pub fn commit_pin_mutation(&mut self, close_popover: bool, cx: &mut Context<Self>) {
         self.save_pins();
+        self.prune_launch_bounces();
         self.refresh_teams();
         if close_popover {
             let _ = self.hover_ctrl.dismiss();
@@ -681,6 +691,7 @@ impl DeskbarModel {
 
         self.settings = next_settings;
         self.pinned_store = next_pins;
+        self.prune_launch_bounces();
         self.pin_drag = None;
         if !self.settings.auto_hide {
             self.edge_ctrl.reset_revealed();
@@ -1125,13 +1136,22 @@ impl DeskbarModel {
     }
 
     pub fn launch_new_window(&mut self, path: &str, sig: &str, cx: &mut Context<Self>) {
-        if !path.is_empty() {
-            let _ = bridge::launch_path(path);
+        let launched = if !path.is_empty() {
+            bridge::launch_path(path)
         } else if !sig.is_empty() {
-            let _ = bridge::launch_signature(sig);
+            bridge::launch_signature(sig)
+        } else {
+            false
+        };
+        let bounced = launched && self.pinned_store.is_pinned(sig, path);
+        if bounced {
+            self.launch_bounces.trigger(sig, path);
         }
         let _ = self.hover_ctrl.dismiss();
         self.hide_popover(cx);
+        if bounced {
+            cx.notify();
+        }
     }
 
     pub fn activate_or_launch_app(
@@ -1149,14 +1169,23 @@ impl DeskbarModel {
                 handled = true;
             }
         }
+        let mut launched = false;
         if !handled && !path.is_empty() && bridge::launch_path(path) {
             handled = true;
+            launched = true;
         }
-        if !handled && !sig.is_empty() {
-            let _ = bridge::launch_signature(sig);
+        if !handled && !sig.is_empty() && bridge::launch_signature(sig) {
+            launched = true;
+        }
+        let bounced = launched && self.pinned_store.is_pinned(sig, path);
+        if bounced {
+            self.launch_bounces.trigger(sig, path);
         }
         let _ = self.hover_ctrl.dismiss();
         self.hide_popover(cx);
+        if bounced {
+            cx.notify();
+        }
     }
 
     /// Smart left-click behavior for Deskbar app icons:

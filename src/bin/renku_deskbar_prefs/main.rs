@@ -18,13 +18,16 @@ use renku_deskbar::autostart::{
     default_launch_override_path, is_boot_autostart_enabled, set_boot_autostart,
 };
 use renku_deskbar::bridge::{self, DeskbarRuntimeStatus, TrayStatus};
+use renku_deskbar::deskbar_anim::{DESKBAR_FEEDBACK_MS, PREFS_CARD_FADE_MS};
 use renku_deskbar::i18n::Catalog;
 use renku_deskbar::icons::{DeskbarIcon, deskbar_icon_image};
 use renku_deskbar::pinned::PinnedStore;
 use renku_deskbar::position::{DeskbarDensity, DeskbarPosition, DeskbarSettings};
+use renku_kit::animation::{Edge, Motion, RenkuAnimateExt, Transition, ms};
 use renku_kit::{
     B_DARKEN_2_TINT, ButtonStyle, ControlLookMetrics, HaikuTheme, TabViewState, renku_box,
-    renku_button, renku_checkbox, renku_group_frame, renku_separator, renku_tab_view, tint_color,
+    renku_button, renku_checkbox, renku_group_frame, renku_separator, renku_tab_view,
+    renku_tab_view_animated, tint_color,
 };
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -259,6 +262,7 @@ struct DeskbarPrefsView {
     runtime_status: DeskbarRuntimeStatus,
     sample_tray: TrayStatus,
     tabs: TabViewState,
+    animate_ui: bool,
     status_feedback: Option<StatusFeedback>,
     focus_handle: FocusHandle,
 }
@@ -269,6 +273,7 @@ impl DeskbarPrefsView {
         theme: HaikuTheme,
         force_appearance: Option<bool>,
         initial_tab: usize,
+        animate_ui: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -309,6 +314,7 @@ impl DeskbarPrefsView {
             runtime_status,
             sample_tray,
             tabs,
+            animate_ui,
             status_feedback: None,
             focus_handle: cx.focus_handle(),
         }
@@ -427,8 +433,9 @@ impl DeskbarPrefsView {
         let colors = position_card_colors(&self.theme, selected);
         let label = self.catalog.tr(pos.label_key()).to_string();
 
-        div()
-            .id(("prefs-pos-card", pos.to_haiku_location() as usize))
+        let pos_id = pos.to_haiku_location() as usize;
+        let card = div()
+            .id(("prefs-pos-card", pos_id))
             .cursor_pointer()
             .flex_1()
             .h(px(position_card_height(&m)))
@@ -472,7 +479,18 @@ impl DeskbarPrefsView {
                     .whitespace_nowrap()
                     .overflow_hidden()
                     .child(SharedString::from(label)),
+            );
+        if self.animate_ui {
+            card.animated(
+                ("prefs-pos-anim", pos_id),
+                Motion::ease_out(ms(PREFS_CARD_FADE_MS)),
             )
+            .bg(colors.bg)
+            .border_color(colors.border)
+            .into_any_element()
+        } else {
+            card.into_any_element()
+        }
     }
 
     fn render_density_card(
@@ -488,7 +506,7 @@ impl DeskbarPrefsView {
         let px_badge = format!("{} px", density.metrics().bar_h as u32);
         let badge_fg = density_badge_color(&self.theme, colors, selected);
 
-        div()
+        let card = div()
             .id(("prefs-density-card", idx))
             .cursor_pointer()
             .flex_1()
@@ -530,7 +548,18 @@ impl DeskbarPrefsView {
                     .text_color(rgb(badge_fg))
                     .whitespace_nowrap()
                     .child(SharedString::from(px_badge)),
+            );
+        if self.animate_ui {
+            card.animated(
+                ("prefs-density-anim", idx),
+                Motion::ease_out(ms(PREFS_CARD_FADE_MS)),
             )
+            .bg(colors.bg)
+            .border_color(colors.border)
+            .into_any_element()
+        } else {
+            card.into_any_element()
+        }
     }
 
     fn render_layout_tab(&self, cx: &mut Context<Self>) -> gpui::Div {
@@ -977,18 +1006,24 @@ impl Render for DeskbarPrefsView {
         };
 
         let entity = cx.entity().clone();
-        let tab_view = renku_tab_view(
-            &self.theme,
-            &self.tabs,
-            move |idx, _ev, _win, app| {
-                entity.update(app, |this, cx| {
-                    this.tabs.select(idx);
-                    this.refresh_live_state();
-                    cx.notify();
-                });
-            },
-            tab_content,
-        );
+        let on_tab_select = move |idx: usize, _ev: &gpui::MouseDownEvent, _win: &mut Window, app: &mut gpui::App| {
+            entity.update(app, |this, cx| {
+                this.tabs.select(idx);
+                this.refresh_live_state();
+                cx.notify();
+            });
+        };
+        let tab_view = if self.animate_ui {
+            renku_tab_view_animated(
+                "db-prefs-tabs",
+                &self.theme,
+                &self.tabs,
+                on_tab_select,
+                tab_content,
+            )
+        } else {
+            renku_tab_view(&self.theme, &self.tabs, on_tab_select, tab_content)
+        };
 
         let mut root = div()
             .track_focus(&self.focus_handle)
@@ -1004,18 +1039,25 @@ impl Render for DeskbarPrefsView {
         if let Some(feedback) = &self.status_feedback {
             let (banner_bg, banner_border, banner_fg) =
                 feedback_banner_colors(&self.theme, feedback.is_error);
-            root = root.child(
-                div()
-                    .bg(rgb(banner_bg))
-                    .border_1()
-                    .border_color(rgb(banner_border))
-                    .rounded(px(2.0))
-                    .px(px(10.0))
-                    .py(px(5.0))
-                    .text_size(px(m.sub_font))
-                    .text_color(rgb(banner_fg))
-                    .child(feedback.message.clone()),
-            );
+            let banner = div()
+                .bg(rgb(banner_bg))
+                .border_1()
+                .border_color(rgb(banner_border))
+                .rounded(px(2.0))
+                .px(px(10.0))
+                .py(px(5.0))
+                .text_size(px(m.sub_font))
+                .text_color(rgb(banner_fg))
+                .child(feedback.message.clone());
+            if self.animate_ui {
+                root = root.child(banner.with_appear_transition(
+                    "db-prefs-feedback",
+                    Transition::move_edge(Edge::Bottom, 6.0).combined(Transition::opacity()),
+                    Motion::ease_out(ms(DESKBAR_FEEDBACK_MS)),
+                ));
+            } else {
+                root = root.child(banner);
+            }
         }
 
         root
@@ -1087,6 +1129,7 @@ fn main() -> std::process::ExitCode {
         None => HaikuTheme::from_system(),
     };
 
+    let animate_ui = headless_frames.is_none();
     let (win_w, win_h) = compute_window_size(&theme.metrics());
 
     Application::with_platform(platform).run(move |cx| {
@@ -1107,6 +1150,7 @@ fn main() -> std::process::ExitCode {
                         theme,
                         appearance_override,
                         initial_tab,
+                        animate_ui,
                         window,
                         cx,
                     )

@@ -33,6 +33,7 @@ use gpui::{
 };
 use gpui_renku::RenkuPlatform;
 use renku_deskbar::bridge::{self, TrayStatus};
+use renku_deskbar::deskbar_anim::LaunchBounceTracker;
 use renku_deskbar::edge_visibility::EdgeVisibilityController;
 use renku_deskbar::i18n::Catalog;
 use renku_deskbar::instance::{
@@ -236,6 +237,7 @@ fn main() -> ExitCode {
             manual_preview_lock: false,
             popover: PopoverMode::Hidden,
             pin_drag: None,
+            launch_bounces: LaunchBounceTracker::new(),
             vert_running_scroll: 0,
             overflow_scroll: 0,
             drop_targets: Vec::new(),
