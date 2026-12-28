@@ -2884,7 +2884,9 @@ is_renku_deskbar_app(const app_info& info)
 	BPath path(&info.ref);
 	if (path.InitCheck() != B_OK || path.Path() == nullptr)
 		return false;
-	return std::strcmp(path.Path(), "/boot/system/apps/RenkuDeskbar") == 0
+	return std::strcmp(path.Path(), "/boot/system/apps/Deskbar") == 0
+		|| std::strcmp(path.Path(), "/boot/home/config/apps/Deskbar") == 0
+		|| std::strcmp(path.Path(), "/boot/system/apps/RenkuDeskbar") == 0
 		|| std::strcmp(path.Path(), "/boot/home/config/apps/RenkuDeskbar") == 0;
 }
 
@@ -2940,7 +2942,9 @@ renku_db_switch_to_renku_deskbar(void)
 {
 	if (be_roster == nullptr)
 		return -1;
-	BEntry entry("/boot/system/apps/RenkuDeskbar", false);
+	BEntry entry("/boot/system/apps/Deskbar", false);
+	if (entry.InitCheck() != B_OK || !entry.Exists() || !entry.IsFile())
+		entry.SetTo("/boot/system/apps/RenkuDeskbar", false);
 	entry_ref ref;
 	if (entry.InitCheck() != B_OK || !entry.Exists() || !entry.IsFile()
 		|| entry.GetRef(&ref) != B_OK) {

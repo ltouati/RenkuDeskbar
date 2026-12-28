@@ -128,10 +128,10 @@ pub enum ShellApp {
 impl ShellApp {
     pub const fn binary_name(self) -> &'static str {
         match self {
-            Self::Spotlight => "RenkuSpotLight",
-            Self::MissionControl => "RenkuMissionControl",
-            Self::ControlCenter => "RenkuControlCenter",
-            Self::NotificationCenter => "RenkuNotificationCenter",
+            Self::Spotlight => "Spotlight",
+            Self::MissionControl => "MissionControl",
+            Self::ControlCenter => "ControlCenter",
+            Self::NotificationCenter => "NotificationCenter",
         }
     }
 

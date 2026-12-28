@@ -20,18 +20,19 @@ use std::os::unix::fs::OpenOptionsExt;
 
 /// Relative path under `$HOME` for the user `launch_daemon` override file.
 pub const LAUNCH_OVERRIDE_REL_PATH: &str = "config/settings/launch/renku-deskbar";
-/// Installed system path of the `RenkuDeskbar` executable.
-pub const RENKU_DESKBAR_APP_PATH: &str = "/boot/system/apps/RenkuDeskbar";
+/// Installed system path of the `Deskbar` executable.
+pub const RENKU_DESKBAR_APP_PATH: &str = "/boot/system/apps/Deskbar";
+const LEGACY_RENKU_DESKBAR_APP_PATH: &str = "/boot/system/apps/RenkuDeskbar";
 /// Installed system path of the `RenkuDeskbar` Preferences preflet.
 pub const RENKU_DESKBAR_PREFS_PATH: &str = "/boot/system/preferences/RenkuDeskbar";
 
 const MAX_LAUNCH_FILE_BYTES: usize = 16 * 1024;
 
 const LAUNCH_OVERRIDE_TEMPLATE: &str = "\
-# Replace classic /system/Deskbar with RenkuDeskbar at boot.
+# Replace classic /system/Deskbar with RenkuOS Deskbar at boot.
 # Delete this file (or disable in RenkuDeskbar Preferences) and restart to revert.
 service x-vnd.Be-TSKB {
-\tlaunch /boot/system/apps/RenkuDeskbar
+\tlaunch /boot/system/apps/Deskbar
 \tlegacy
 }
 ";
@@ -160,7 +161,10 @@ pub fn parse_launch_override_enabled(contents: &str) -> bool {
         i += 1;
     }
 
-    last_launch.as_deref() == Some(RENKU_DESKBAR_APP_PATH)
+    matches!(
+        last_launch.as_deref(),
+        Some(RENKU_DESKBAR_APP_PATH | LEGACY_RENKU_DESKBAR_APP_PATH)
+    )
 }
 
 fn validate_override_path(path: &Path) -> Result<(), String> {

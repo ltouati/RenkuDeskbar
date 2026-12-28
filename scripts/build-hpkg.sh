@@ -65,8 +65,8 @@ mkdir -p "$STAGE_DIR/data/licenses"
 mkdir -p "$STAGE_DIR/data/locale/catalogs/application/x-vnd.RenkuOS-Deskbar"
 mkdir -p "$OUT_DIR"
 
-cp "$DB_BIN" "$STAGE_DIR/apps/RenkuDeskbar"
-chmod 0755 "$STAGE_DIR/apps/RenkuDeskbar"
+cp "$DB_BIN" "$STAGE_DIR/apps/Deskbar"
+chmod 0755 "$STAGE_DIR/apps/Deskbar"
 cp "$PREFS_BIN" "$STAGE_DIR/preferences/RenkuDeskbar"
 chmod 0755 "$STAGE_DIR/preferences/RenkuDeskbar"
 
@@ -101,16 +101,16 @@ embed_rdef() {
   echo "[OK] Embedded & verified $(basename "$target_bin") resources via ${backend} (${expected_sig})"
 }
 
-embed_rdef "$STAGE_DIR/apps/RenkuDeskbar" \
+embed_rdef "$STAGE_DIR/apps/Deskbar" \
   "$ROOT_DIR/packaging/RenkuDeskbar.rdef" \
   "application/x-vnd.RenkuOS-Deskbar"
 embed_rdef "$STAGE_DIR/preferences/RenkuDeskbar" \
   "$ROOT_DIR/packaging/RenkuDeskbarPrefs.rdef" \
   "application/x-vnd.RenkuOS-DeskbarPrefs"
 
-ln -sf "../apps/RenkuDeskbar" "$STAGE_DIR/bin/renku-deskbar"
+ln -sf "../apps/Deskbar" "$STAGE_DIR/bin/renku-deskbar"
 ln -sf "../preferences/RenkuDeskbar" "$STAGE_DIR/bin/renku-deskbar-prefs"
-ln -sf "../../../../apps/RenkuDeskbar" "$STAGE_DIR/data/deskbar/menu/Applications/RenkuDeskbar"
+ln -sf "../../../../apps/Deskbar" "$STAGE_DIR/data/deskbar/menu/Applications/Deskbar"
 ln -sf "../../../../preferences/RenkuDeskbar" "$STAGE_DIR/data/deskbar/menu/Preferences/RenkuDeskbar"
 cp "$ROOT_DIR/LICENSE" "$STAGE_DIR/data/licenses/MIT"
 cp "$ROOT_DIR"/data/locale/catalogs/*.catkeys \

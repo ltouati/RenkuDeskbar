@@ -516,20 +516,20 @@ mod tests {
 
     #[test]
     fn shell_apps_match_installed_renku_binary_names_and_signatures() {
-        assert_eq!(ShellApp::Spotlight.binary_name(), "RenkuSpotLight");
+        assert_eq!(ShellApp::Spotlight.binary_name(), "Spotlight");
         assert_eq!(
             ShellApp::Spotlight.signature(),
             "application/x-vnd.RenkuOS-Spotlight"
         );
-        assert_eq!(ShellApp::MissionControl.binary_name(), "RenkuMissionControl");
+        assert_eq!(ShellApp::MissionControl.binary_name(), "MissionControl");
         assert_eq!(
             ShellApp::MissionControl.signature(),
             "application/x-vnd.RenkuOS-MissionControl"
         );
-        assert_eq!(ShellApp::ControlCenter.binary_name(), "RenkuControlCenter");
+        assert_eq!(ShellApp::ControlCenter.binary_name(), "ControlCenter");
         assert_eq!(
             ShellApp::NotificationCenter.binary_name(),
-            "RenkuNotificationCenter"
+            "NotificationCenter"
         );
     }
 
