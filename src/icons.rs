@@ -95,22 +95,13 @@ fn draw_icon(icon: DeskbarIcon, size_px: u32, fg: u32) -> AaCanvas {
 
     match icon {
         DeskbarIcon::RenkuLeaf => {
-            // Iconic Haiku/RenkuOS tri-petal leaf mark (emerald green, amber gold, ruby coral)
-            let green = 0x3FB950;
-            let gold = 0xFFCB00;
-            let coral = 0xEA5B48;
-            let teal = 0x2F81F7;
-            // Center stem
-            c.stroke_line(cx, s * 0.84, cx, s * 0.40, stroke * 1.15, green);
-            // Left teal/green leaf
-            c.fill_circle(s * 0.30, s * 0.44, s * 0.17, green);
-            c.fill_circle(s * 0.36, s * 0.34, s * 0.12, teal);
-            // Top gold leaf
-            c.fill_circle(cx, s * 0.28, s * 0.18, gold);
-            // Right coral leaf
-            c.fill_circle(s * 0.70, s * 0.46, s * 0.17, coral);
-            // Subtle center bud highlight
-            c.fill_circle(cx, s * 0.48, s * 0.10, 0xFFFFFF);
+            // Official RenkuOS three-ascending-dots brand mark (from
+            // `data/artwork/RenkuOS logo.svg` group `g13`): small & medium
+            // theme-adaptive slate dots rising into the large `#FC5B01` orange dot.
+            let renku_orange = 0xFC5B01;
+            c.fill_circle(s * 0.16, s * 0.67, s * 0.115, fg);
+            c.fill_circle(s * 0.42, s * 0.48, s * 0.165, fg);
+            c.fill_circle(s * 0.77, s * 0.41, s * 0.215, renku_orange);
         }
         DeskbarIcon::Spotlight => {
             let r = s * 0.25;

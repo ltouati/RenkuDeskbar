@@ -14,10 +14,10 @@ use crate::types::{
 };
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    Context, ElementId, Entity, FocusHandle, ImageSource, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Render, RenderImage, ScrollDelta,
-    ScrollEvent, SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div, img,
-    px, rgb, rgba,
+    Context, ElementId, Entity, FocusHandle, FontWeight, ImageSource, InteractiveElement,
+    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Render, RenderImage,
+    ScrollDelta, ScrollEvent, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
+    div, img, px, rgb, rgba,
 };
 use renku_deskbar::deskbar_anim::{
     DESKBAR_HIGHLIGHT_MS, apply_bounce_offset, launch_bounce_timeline, transparent_matching,
@@ -373,10 +373,14 @@ impl DeskbarView {
                     )
                     .child(
                         div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .font_weight(FontWeight::BOLD)
                             .text_size(px(dm.font_size + 0.5))
-                            .text_color(rgb(p.text))
                             .whitespace_nowrap()
-                            .child("RenkuOS"),
+                            .child(div().text_color(rgb(p.text)).child("Renku"))
+                            .child(div().text_color(rgb(0xFD5A01)).child("OS")),
                     )
                     .animate_bg(
                         "db-renku-menu-btn-bg",
@@ -1316,10 +1320,14 @@ impl DeskbarView {
                     )
                     .child(
                         div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .font_weight(FontWeight::BOLD)
                             .text_size(px(12.0))
-                            .text_color(rgb(p.text))
                             .whitespace_nowrap()
-                            .child("RenkuOS"),
+                            .child(div().text_color(rgb(p.text)).child("Renku"))
+                            .child(div().text_color(rgb(0xFD5A01)).child("OS")),
                     )
                     .animate_bg(
                         "db-v-menu-btn-bg",
