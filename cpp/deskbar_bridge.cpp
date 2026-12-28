@@ -2693,8 +2693,21 @@ renku_db_load_icon_bgra(const char* path, const char* sig, uint32_t dim,
 	}
 	std::memset(bmp.Bits(), 0, static_cast<size_t>(bmp.BitsLength()));
 
-	if (BNodeInfo::GetTrackerIcon(&ref, &bmp, static_cast<icon_size>(dim)) != B_OK)
+	bool loaded = false;
+	{
+		BFile file(&ref, B_READ_ONLY);
+		if (file.InitCheck() == B_OK) {
+			BAppFileInfo appInfo(&file);
+			if (appInfo.InitCheck() == B_OK
+				&& appInfo.GetIcon(&bmp, static_cast<icon_size>(dim)) == B_OK) {
+				loaded = true;
+			}
+		}
+	}
+	if (!loaded
+		&& BNodeInfo::GetTrackerIcon(&ref, &bmp, static_cast<icon_size>(dim)) != B_OK) {
 		return -4;
+	}
 
 	size_t rowBytes = static_cast<size_t>(dim) * 4u;
 	uint64_t stride = static_cast<uint64_t>(bmp.BytesPerRow());
