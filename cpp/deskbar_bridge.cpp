@@ -79,6 +79,24 @@ private:
 	BMessenger* fMessenger;
 };
 
+// Matches Haiku headers/private/app/RosterPrivate.h (libbe.so exports _ShutDown)
+class BRoster::Private {
+public:
+	explicit Private(BRoster& roster)
+		:
+		fRoster(&roster)
+	{
+	}
+
+	status_t ShutDown(bool reboot, bool confirm, bool synchronous)
+	{
+		return fRoster->_ShutDown(reboot, confirm, synchronous);
+	}
+
+private:
+	BRoster* fRoster;
+};
+
 // Exact ABI-matching declarations from RenkuOS headers/private/interface/WindowInfo.h
 struct window_info {
 	team_id		team;
@@ -3070,18 +3088,15 @@ renku_db_check_slide_hide_watchdog(void)
 int32_t
 renku_db_system_power(int32_t reboot)
 {
-	// Native registrar shutdown/reboot request matching BRoster::_ShutDown()
-	// (B_REG_SHUT_DOWN = 'rgsh', no fork()).
-	BMessenger registrar("application/x-vnd.Be-ROST");
-	if (!registrar.IsValid())
-		return -1;
-	static const uint32 kRegShutDown = 'rgsh';
-	BMessage msg(kRegShutDown);
-	msg.AddBool("reboot", reboot != 0);
-	msg.AddBool("confirm", false);
-	msg.AddBool("synchronous", false);
-	return registrar.SendMessage(&msg, static_cast<BHandler*>(nullptr),
-		kIpcTimeout) == B_OK ? 0 : -2;
+	// Native registrar shutdown/reboot request matching classic Haiku Deskbar
+	// (BarApp.cpp -> BRoster::Private(roster).ShutDown(reboot, false, false)).
+	// Previously this targeted "application/x-vnd.Be-ROST" which does not exist
+	// on Haiku/RenkuOS (registrar is "application/x-vnd.haiku-registrar" via
+	// BLaunchRoster).
+	BRoster roster;
+	BRoster::Private rosterPrivate(roster);
+	status_t err = rosterPrivate.ShutDown(reboot != 0, false, false);
+	return err == B_OK ? 0 : -1;
 }
 
 } // extern "C"

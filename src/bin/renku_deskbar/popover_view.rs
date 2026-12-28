@@ -1479,7 +1479,11 @@ impl PopoverView {
                                 move |_, _, cx| {
                                     cx.stop_propagation();
                                     m.update(cx, |s, cx| s.hide_popover(cx));
-                                    bridge::system_power(true);
+                                    cx.background_executor()
+                                        .spawn(async move {
+                                            bridge::system_power(true);
+                                        })
+                                        .detach();
                                 }
                             })
                             .child(
@@ -1512,7 +1516,11 @@ impl PopoverView {
                                 move |_, _, cx| {
                                     cx.stop_propagation();
                                     m.update(cx, |s, cx| s.hide_popover(cx));
-                                    bridge::system_power(false);
+                                    cx.background_executor()
+                                        .spawn(async move {
+                                            bridge::system_power(false);
+                                        })
+                                        .detach();
                                 }
                             })
                             .child(

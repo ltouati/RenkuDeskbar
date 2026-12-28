@@ -82,7 +82,7 @@ embed_rdef() {
   local backend=""
   if [[ -x "$RC_TOOL" && -x "$XRES_TOOL" ]]; then
     local rsrc_tmp
-    rsrc_tmp="$(mktemp "$STAGE_DIR/.rsrc.XXXXXX")"
+    rsrc_tmp="$(mktemp "$STAGE_DIR/res.XXXXXX.rsrc")"
     "$RC_TOOL" -o "$rsrc_tmp" "$rdef_file"
     "$XRES_TOOL" -o "$target_bin" "$rsrc_tmp"
     if [[ -x "$RESATTR_TOOL" ]]; then
