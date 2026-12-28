@@ -76,16 +76,28 @@ impl SlideHideWatchdog {
     }
 }
 
-/// Deterministic width of the right-aligned horizontal clock/date box so the
-/// native `"Status"` view aligns flush to the divider without font-metric drift.
+/// Deterministic width of the right-aligned horizontal clock/date box at 1x (`12 px`).
 pub fn clock_box_width(show_date: bool, show_seconds: bool) -> f32 {
-    if show_seconds {
+    clock_box_width_scaled(show_date, show_seconds, 12.0)
+}
+
+/// Deterministic width of the right-aligned horizontal clock/date box scaled to
+/// the live system font size so clock & date labels never clip on HiDPI displays.
+pub fn clock_box_width_scaled(show_date: bool, show_seconds: bool, font_size: f32) -> f32 {
+    let fs = if font_size.is_finite() {
+        font_size.clamp(10.0, 24.0)
+    } else {
+        12.0
+    };
+    let scale = (fs / 12.0).max(1.0);
+    let base = if show_seconds {
         88.0
     } else if show_date {
         84.0
     } else {
         56.0
-    }
+    };
+    (base * scale).round()
 }
 
 /// Exact height of the vertical `status_tray` section (including 1px top/bottom

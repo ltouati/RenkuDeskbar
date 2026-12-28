@@ -59,7 +59,10 @@ impl PopoverView {
     }
 
     fn render_app_tooltip(&self, name: String, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let p = self.model.read(cx).palette();
+        let (p, mm) = {
+            let st = self.model.read(cx);
+            (st.palette(), st.menu_metrics())
+        };
         div()
             .id("db-app-tooltip")
             .size_full()
@@ -81,7 +84,7 @@ impl PopoverView {
                 div()
                     .overflow_hidden()
                     .whitespace_nowrap()
-                    .text_size(px(12.0))
+                    .text_size(px(mm.item_font))
                     .text_color(rgb(p.text))
                     .child(SharedString::from(truncate_title(&name, 28))),
             )
@@ -93,7 +96,7 @@ impl PopoverView {
         content: PreviewContent,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let (p, tr_new, tr_pin_label, tr_empty, tr_minimized) = {
+        let (p, mm, tr_new, tr_pin_label, tr_empty, tr_minimized) = {
             let st = self.model.read(cx);
             let pin_label = if content.anchor.is_pinned {
                 st.catalog.tr("Unpin").to_string()
@@ -102,6 +105,7 @@ impl PopoverView {
             };
             (
                 st.palette(),
+                st.menu_metrics(),
                 st.catalog.tr("New Window").to_string(),
                 pin_label,
                 st.catalog.tr("No open windows").to_string(),
@@ -126,7 +130,7 @@ impl PopoverView {
             cards_row = cards_row.child(
                 div()
                     .py(px(10.0))
-                    .text_size(px(12.0))
+                    .text_size(px(mm.item_font))
                     .text_color(rgb(p.subtext))
                     .child(SharedString::from(tr_empty)),
             );
@@ -181,7 +185,7 @@ impl PopoverView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(px(11.0))
+                            .text_size(px(mm.footer_font))
                             .text_color(rgb(p.subtext))
                             .child(SharedString::from(title.clone()))
                             .into_any_element()
@@ -197,7 +201,7 @@ impl PopoverView {
                             .py(px(2.0))
                             .rounded(px(4.0))
                             .bg(rgba(rgb_alpha(0x10141C, 0.84)))
-                            .text_size(px(10.0))
+                            .text_size(px(mm.badge_font))
                             .text_color(rgb(0xF2F5FA))
                             .child(SharedString::from(tr_minimized.clone())),
                     );
@@ -205,7 +209,7 @@ impl PopoverView {
 
                 let mut titlebar = div()
                     .w_full()
-                    .h(px(24.0))
+                    .h(px((24.0 * mm.scale).round().min(34.0)))
                     .px(px(7.0))
                     .bg(rgb(tab_bg))
                     .flex()
@@ -219,7 +223,7 @@ impl PopoverView {
                             .min_w_0()
                             .overflow_hidden()
                             .whitespace_nowrap()
-                            .text_size(px(11.5))
+                            .text_size(px(mm.search_font.min(16.0)))
                             .text_color(rgb(tab_fg))
                             .child(SharedString::from(title)),
                     );
@@ -231,7 +235,7 @@ impl PopoverView {
                             .py(px(1.0))
                             .rounded(px(3.0))
                             .bg(rgb(RENKU_BLUE_HEX))
-                            .text_size(px(9.5))
+                            .text_size(px(mm.badge_font.min(13.0)))
                             .text_color(rgb(0xFFFFFF))
                             .flex_shrink_0()
                             .child(SharedString::from(badge)),
@@ -331,7 +335,7 @@ impl PopoverView {
                     .py(px(4.0))
                     .rounded(px(5.0))
                     .hover(|s| s.bg(rgba(p.btn_hover_rgba)))
-                    .text_size(px(12.0))
+                    .text_size(px(mm.item_font))
                     .text_color(rgb(p.text))
                     .on_mouse_down(MouseButton::Left, {
                         let m = self.model.clone();
@@ -386,7 +390,7 @@ impl PopoverView {
                     )
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(px(mm.footer_font))
                             .text_color(rgb(p.subtext))
                             .child(SharedString::from(format!(
                                 "{} / {}",
@@ -437,7 +441,7 @@ impl PopoverView {
                 .py(px(4.0))
                 .rounded(px(5.0))
                 .hover(|s| s.bg(rgba(p.btn_hover_rgba)))
-                .text_size(px(12.0))
+                .text_size(px(mm.item_font))
                 .text_color(rgb(p.text))
                 .on_mouse_down(MouseButton::Left, {
                     let m = self.model.clone();

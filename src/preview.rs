@@ -261,11 +261,23 @@ pub fn preview_page_slice(total_windows: usize, page: usize) -> std::ops::Range<
     start..end
 }
 
-/// Computes compact pill tooltip size for non-running pinned app icons.
+/// Computes compact pill tooltip size for non-running pinned app icons at 1x (`12 px`).
 pub fn compute_tooltip_popover_size(app_name: &str) -> (f32, f32) {
+    compute_tooltip_popover_size_scaled(app_name, 12.0)
+}
+
+/// Computes compact pill tooltip size scaled to the live system font size.
+pub fn compute_tooltip_popover_size_scaled(app_name: &str, font_size: f32) -> (f32, f32) {
+    let fs = if font_size.is_finite() {
+        font_size.clamp(10.0, 24.0)
+    } else {
+        12.0
+    };
+    let scale = (fs / 12.0).max(1.0);
     let chars = app_name.trim().chars().count().clamp(4, 28) as f32;
-    let w = (chars * 7.6 + 24.0).clamp(84.0, 232.0);
-    (w, 32.0)
+    let w = (chars * (7.6 * scale) + 24.0 * scale).clamp(84.0 * scale, 232.0 * scale);
+    let h = (32.0 * scale).round();
+    (w.round(), h)
 }
 
 /// Formats a compact workspace badge (`"WS 2"`) when a window lives on a
@@ -327,16 +339,33 @@ pub fn decide_app_click_action(windows: &[crate::bridge::TeamWindowInfo]) -> App
 }
 
 /// Computes the exact pixel `(width, height)` of the Concept C Roll-Over Window
-/// Preview Popover for `window_count` windows (clamped to `1..=MAX_PREVIEW_CARDS`
-/// cards across, or a compact single-row action strip when `window_count == 0`).
+/// Preview Popover for `window_count` windows at 1x (`12 px`).
 pub fn compute_preview_popover_size(window_count: usize, max_screen_w: f32) -> (f32, f32) {
+    compute_preview_popover_size_scaled(window_count, max_screen_w, 12.0)
+}
+
+/// Computes the Concept C Roll-Over Window Preview Popover `(width, height)`
+/// scaled to accommodate the live system font size in titlebars and footer actions.
+pub fn compute_preview_popover_size_scaled(
+    window_count: usize,
+    max_screen_w: f32,
+    font_size: f32,
+) -> (f32, f32) {
+    let fs = if font_size.is_finite() {
+        font_size.clamp(10.0, 24.0)
+    } else {
+        12.0
+    };
+    let scale = (fs / 12.0).max(1.0);
     if window_count == 0 {
-        return (248.0, 92.0);
+        return ((248.0 * scale).round(), (92.0 * scale).round());
     }
     let cols = window_count.clamp(1, MAX_PREVIEW_CARDS) as f32;
     let raw_w = PREVIEW_PADDING * 2.0 + cols * PREVIEW_CARD_W + (cols - 1.0) * PREVIEW_CARD_GAP;
     let w = raw_w.min((max_screen_w - 32.0).max(240.0));
-    let h = PREVIEW_PADDING * 2.0 + PREVIEW_CARD_H + 8.0 + PREVIEW_FOOTER_H;
+    let footer_h = (PREVIEW_FOOTER_H * scale).round();
+    let title_extra = ((scale - 1.0) * 10.0).round();
+    let h = PREVIEW_PADDING * 2.0 + PREVIEW_CARD_H + title_extra + 8.0 + footer_h;
     (w, h)
 }
 
@@ -740,6 +769,11 @@ mod tests {
 
         let (tw, th) = compute_tooltip_popover_size("Terminal");
         assert!(tw >= 84.0 && th == 32.0);
+        let (tw15, th15) = compute_tooltip_popover_size_scaled("Terminal", 18.0);
+        assert!(tw15 > tw && th15 == 48.0);
+        let (pw15, ph15) = compute_preview_popover_size_scaled(1, 2880.0, 18.0);
+        let (_, ph10) = compute_preview_popover_size_scaled(1, 1920.0, 12.0);
+        assert!(pw15 > 0.0 && ph15 > ph10);
 
         let p0 = eval_popover_open_anim(0.0, DeskbarPosition::Bottom);
         assert!(!p0.finished && p0.offset_y > 0.0 && p0.opacity < 0.5);

@@ -33,7 +33,7 @@ use renku_deskbar::position::{
 use renku_deskbar::preview::{HoverTransition, PreviewAnchor, reconcile_anchor_with_pointer};
 use renku_deskbar::replicants::{
     HORIZONTAL_TRAY_HEIGHT, VERTICAL_CLOCK_ROW_HEIGHT, VERTICAL_HEADER_HEIGHT,
-    VERTICAL_STATUS_GAP_Y, VERTICAL_STATUS_PADDING_Y, clock_box_width,
+    VERTICAL_STATUS_GAP_Y, VERTICAL_STATUS_PADDING_Y, clock_box_width_scaled,
     compute_tray_frame_horizontal, compute_tray_frame_vertical, vertical_status_tray_height,
 };
 use std::sync::Arc;
@@ -88,6 +88,7 @@ impl DeskbarView {
     fn render_horizontal(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let (
             p,
+            mm,
             pos,
             density,
             menu_open,
@@ -105,6 +106,7 @@ impl DeskbarView {
             drag_state,
         ) = self.model.update(cx, |st, _| {
             let p = st.palette();
+            let mm = st.menu_metrics();
             let pos = st.settings.position;
             let density = st.settings.density;
             let menu_open = matches!(st.popover, PopoverMode::RenkuMenu { .. });
@@ -150,6 +152,7 @@ impl DeskbarView {
             let drag_state = st.pin_drag.clone();
             (
                 p,
+                mm,
                 pos,
                 density,
                 menu_open,
@@ -200,7 +203,7 @@ impl DeskbarView {
             + 9.0
             + 6.0;
 
-        let clock_w = clock_box_width(show_date, show_seconds);
+        let clock_w = clock_box_width_scaled(show_date, show_seconds, mm.item_font);
         let tray_frame =
             compute_tray_frame_horizontal(bar_w, bar_h, clock_w, replicant_metrics.content_w);
         let right_cluster_w =
@@ -1000,7 +1003,15 @@ impl DeskbarView {
             right_tray = right_tray.child(div().w(px(1.0)).h(px(divider_h)).bg(rgb(p.divider)));
         }
 
-        let clock_h = (dm.bar_h - 8.0).clamp(26.0, 40.0);
+        let clock_h = (dm.bar_h - 6.0).clamp(26.0, 46.0);
+        let time_font = mm
+            .item_font
+            .max(dm.font_size + 0.5)
+            .min((dm.bar_h * 0.36).floor().max(12.0));
+        let date_font = mm
+            .badge_font
+            .max(dm.font_size - 2.0)
+            .min((dm.bar_h * 0.28).floor().max(10.0));
         let clock_anchor = ScreenRect::new(
             (bar_w - 8.0 - clock_w).max(0.0),
             ((bar_h - clock_h) * 0.5).max(2.0),
@@ -1045,8 +1056,8 @@ impl DeskbarView {
             })
             .child(
                 div()
-                    .text_size(px(dm.font_size + 0.5))
-                    .line_height(px(dm.font_size + 2.0))
+                    .text_size(px(time_font))
+                    .line_height(px(time_font + 2.0))
                     .text_color(rgb(p.text))
                     .whitespace_nowrap()
                     .child(SharedString::from(time_text)),
@@ -1054,8 +1065,8 @@ impl DeskbarView {
         if show_date {
             clock_box = clock_box.child(
                 div()
-                    .text_size(px((dm.font_size - 2.0).max(9.5)))
-                    .line_height(px(dm.font_size))
+                    .text_size(px(date_font))
+                    .line_height(px(date_font + 2.0))
                     .text_color(rgb(p.subtext))
                     .whitespace_nowrap()
                     .child(SharedString::from(date_text)),
@@ -1070,6 +1081,7 @@ impl DeskbarView {
     fn render_vertical(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let (
             p,
+            mm,
             pos,
             density,
             is_top_anchor,
@@ -1087,6 +1099,7 @@ impl DeskbarView {
             running_items,
         ) = self.model.update(cx, |st, _| {
             let p = st.palette();
+            let mm = st.menu_metrics();
             let pos = st.settings.position;
             let density = st.settings.density;
             let is_top_anchor = pos.is_top();
@@ -1140,6 +1153,7 @@ impl DeskbarView {
             };
             (
                 p,
+                mm,
                 pos,
                 density,
                 is_top_anchor,
@@ -1241,7 +1255,7 @@ impl DeskbarView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(10.5))
+                    .text_size(px(mm.badge_font.min(13.0)))
                     .text_color(rgb(p.text))
                     .on_mouse_down(MouseButton::Left, {
                         let m = self.model.clone();
@@ -1324,7 +1338,7 @@ impl DeskbarView {
                             .flex_row()
                             .items_center()
                             .font_weight(FontWeight::BOLD)
-                            .text_size(px(12.0))
+                            .text_size(px(mm.item_font.min(15.0)))
                             .whitespace_nowrap()
                             .child(div().text_color(rgb(p.text)).child("Renku"))
                             .child(div().text_color(rgb(0xFD5A01)).child("OS")),
@@ -1408,7 +1422,7 @@ impl DeskbarView {
             })
             .child(
                 div()
-                    .text_size(px(dm.font_size))
+                    .text_size(px(mm.item_font.min(16.0)))
                     .text_color(rgb(p.text))
                     .whitespace_nowrap()
                     .child(SharedString::from(time_text)),
@@ -1416,7 +1430,7 @@ impl DeskbarView {
         if show_date {
             clock_row = clock_row.child(
                 div()
-                    .text_size(px((dm.font_size - 1.5).max(10.0)))
+                    .text_size(px(mm.badge_font.min(14.0)))
                     .text_color(rgb(p.subtext))
                     .whitespace_nowrap()
                     .child(SharedString::from(date_text)),
@@ -1888,7 +1902,7 @@ impl DeskbarView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(10.0))
+                    .text_size(px(mm.badge_font.min(13.0)))
                     .text_color(rgb(p.subtext))
                     .child(SharedString::from(format!(
                         "{}–{} / {}",

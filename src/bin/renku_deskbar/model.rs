@@ -32,12 +32,12 @@ use renku_deskbar::position::{
 };
 use renku_deskbar::preview::{
     AppClickAction, HoverPreviewController, HoverTransition, MAX_PREVIEW_WINDOWS_TOTAL,
-    PointerPopoverAction, PreviewAnchor, compute_preview_popover_size,
-    compute_tooltip_popover_size, decide_app_click_action, evaluate_global_pointer,
+    PointerPopoverAction, PreviewAnchor, compute_preview_popover_size_scaled,
+    compute_tooltip_popover_size_scaled, decide_app_click_action, evaluate_global_pointer,
     preview_page_count, preview_page_slice, rect_contains,
 };
 use renku_deskbar::replicants::{
-    ReplicantTrayMetrics, clock_box_width, compute_tray_frame_horizontal,
+    ReplicantTrayMetrics, clock_box_width_scaled, compute_tray_frame_horizontal,
     compute_tray_frame_vertical,
 };
 use std::path::Path;
@@ -241,7 +241,11 @@ impl DeskbarModel {
                 self.replicants.content_h,
             )
         } else {
-            let clock_w = clock_box_width(self.settings.show_date, self.settings.show_seconds);
+            let clock_w = clock_box_width_scaled(
+                self.settings.show_date,
+                self.settings.show_seconds,
+                self.menu_font_size,
+            );
             compute_tray_frame_horizontal(
                 self.bar_rect.w,
                 self.bar_rect.h,
@@ -769,7 +773,9 @@ impl DeskbarModel {
 
         // Compact tooltip for non-running pinned app icons (avoids empty box).
         if anchor.team_ids.is_empty() {
-            let (pw, ph) = compute_tooltip_popover_size(&anchor.app_name);
+            self.refresh_menu_font_size();
+            let (pw, ph) =
+                compute_tooltip_popover_size_scaled(&anchor.app_name, self.menu_font_size);
             let pop_rect = compute_popover_rect(
                 self.screen.bounds,
                 self.base_bar_rect,
@@ -815,7 +821,9 @@ impl DeskbarModel {
         }
 
         if cards.is_empty() && anchor.is_pinned {
-            let (pw, ph) = compute_tooltip_popover_size(&anchor.app_name);
+            self.refresh_menu_font_size();
+            let (pw, ph) =
+                compute_tooltip_popover_size_scaled(&anchor.app_name, self.menu_font_size);
             let pop_rect = compute_popover_rect(
                 self.screen.bounds,
                 self.base_bar_rect,
@@ -834,7 +842,12 @@ impl DeskbarModel {
         }
 
         let visible_on_page = preview_page_slice(cards.len(), 0).len();
-        let (pw, ph) = compute_preview_popover_size(visible_on_page, self.screen.bounds.w);
+        self.refresh_menu_font_size();
+        let (pw, ph) = compute_preview_popover_size_scaled(
+            visible_on_page,
+            self.screen.bounds.w,
+            self.menu_font_size,
+        );
         let pop_rect = compute_popover_rect(
             self.screen.bounds,
             self.base_bar_rect,
@@ -874,7 +887,11 @@ impl DeskbarModel {
                     card.thumbnail = bgra_to_render_image(width, height, slice.to_vec());
                 }
             }
-            let (pw, ph) = compute_preview_popover_size(range.len(), self.screen.bounds.w);
+            let (pw, ph) = compute_preview_popover_size_scaled(
+                range.len(),
+                self.screen.bounds.w,
+                self.menu_font_size,
+            );
             next_rect = Some(compute_popover_rect(
                 self.screen.bounds,
                 self.base_bar_rect,
@@ -968,7 +985,11 @@ impl DeskbarModel {
                     content.page = total_pages.saturating_sub(1);
                 }
                 let range = preview_page_slice(content.windows.len(), content.page);
-                let (pw, ph) = compute_preview_popover_size(range.len(), self.screen.bounds.w);
+                let (pw, ph) = compute_preview_popover_size_scaled(
+                range.len(),
+                self.screen.bounds.w,
+                self.menu_font_size,
+            );
                 remaining_rect = Some(compute_popover_rect(
                     self.screen.bounds,
                     self.base_bar_rect,
