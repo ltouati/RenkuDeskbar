@@ -228,6 +228,7 @@ fn main() -> ExitCode {
             menu_apps: Vec::new(),
             menu_prefs: Vec::new(),
             menu_recent: Vec::new(),
+            menu_font_size: renku_kit::HaikuTheme::from_system().plain_font_size,
             menu_search: String::new(),
             menu_selected_idx: 0,
             menu_keyboard_active: false,

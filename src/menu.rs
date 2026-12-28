@@ -23,6 +23,119 @@ const MAX_INSPECTED_ENTRIES: usize = 8192;
 /// Duration of the horizontal folder drill-down slide transition (seconds).
 pub const MENU_SLIDE_DURATION_SECS: f32 = 0.18;
 
+/// Dynamic typography and geometry metrics for RenkuDeskbar menus and popovers,
+/// derived from the live system plain/menu font size (`be_plain_font->Size()`,
+/// which `app_server` scales automatically on HiDPI displays — e.g. `12 px` at
+/// 1x, `18 px` at 1.5x, `24 px` at 2x).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MenuMetrics {
+    pub scale: f32,
+    pub item_font: f32,
+    pub heading_font: f32,
+    pub tab_font: f32,
+    pub search_font: f32,
+    pub footer_font: f32,
+    pub badge_font: f32,
+    pub row_h: f32,
+    pub context_row_h: f32,
+    pub tab_h: f32,
+    pub search_h: f32,
+    pub pos_card_h: f32,
+    pub icon_size: f32,
+    pub small_icon_size: f32,
+}
+
+impl MenuMetrics {
+    /// Computes menu typography and geometry from the live system font size.
+    /// Non-finite values fall back to `12.0 px`; finite values clamp to `10..=24 px`.
+    pub fn from_font_size(font_size: f32) -> Self {
+        let fs = if font_size.is_finite() {
+            font_size.clamp(10.0, 24.0)
+        } else {
+            12.0
+        };
+        let scale = (fs / 12.0).max(1.0);
+        Self {
+            scale,
+            item_font: fs,
+            heading_font: if (scale - 1.0).abs() < 0.01 {
+                fs + 0.5
+            } else {
+                (fs + 0.5 * scale).round()
+            },
+            tab_font: (fs * 0.92).round().max(11.0),
+            search_font: if (scale - 1.0).abs() < 0.01 {
+                11.5
+            } else {
+                (fs * 0.96).round().max(11.5)
+            },
+            footer_font: (fs * 0.92).round().max(11.0),
+            badge_font: (fs * 0.85).round().max(10.0),
+            row_h: (fs + 16.0 * scale).round().max(24.0),
+            context_row_h: (30.0 * scale).round(),
+            tab_h: (26.0 * scale).round(),
+            search_h: (28.0 * scale).round(),
+            pos_card_h: (38.0 * scale).round(),
+            icon_size: (18.0 * scale).round().clamp(18.0, 32.0),
+            small_icon_size: (13.0 * scale).round().clamp(13.0, 22.0),
+        }
+    }
+
+    /// Computes `(width, height)` for the main Renku menu popover, clamped to
+    /// remain comfortably inside the active screen viewport.
+    pub fn renku_menu_size(&self, screen_w: f32, screen_h: f32) -> (f32, f32) {
+        let max_w = if screen_w.is_finite() && screen_w > 352.0 {
+            screen_w - 32.0
+        } else {
+            320.0
+        };
+        let max_h = if screen_h.is_finite() && screen_h > 400.0 {
+            screen_h - 80.0
+        } else {
+            320.0
+        };
+        let w = (380.0 * self.scale).round().clamp(320.0, max_w);
+        let h = (464.0 * self.scale).round().clamp(320.0, max_h);
+        (w, h)
+    }
+
+    /// Inner scrollable pane width for horizontal folder drill-down slides.
+    pub fn pane_width(&self, menu_w: f32) -> f32 {
+        (menu_w - 22.0).max(280.0)
+    }
+
+    /// Two-column position card width inside the Position tab.
+    pub fn pos_card_width(&self, menu_w: f32) -> f32 {
+        ((menu_w - 20.0 - 6.0) * 0.5).floor().max(120.0)
+    }
+
+    /// Popover dimensions for the clock right-click context menu.
+    pub fn clock_menu_size(&self) -> (f32, f32) {
+        ((264.0 * self.scale).round(), (166.0 * self.scale).round())
+    }
+
+    /// Popover dimensions for an app right-click context menu.
+    pub fn app_context_menu_size(&self, rows: usize) -> (f32, f32) {
+        let w = (204.0 * self.scale).round();
+        let h = (rows as f32 * self.context_row_h + (44.0 * self.scale).round())
+            .clamp((136.0 * self.scale).round(), (260.0 * self.scale).round());
+        (w, h)
+    }
+
+    /// Popover dimensions for the overflow running-apps popover.
+    pub fn overflow_menu_size(&self, rows: usize, has_scroll: bool) -> (f32, f32) {
+        let w = (236.0 * self.scale).round();
+        let extra = if has_scroll {
+            (40.0 * self.scale).round()
+        } else {
+            (22.0 * self.scale).round()
+        };
+        let h = (rows as f32 * (self.context_row_h + 2.0) + extra)
+            .clamp((56.0 * self.scale).round(), (362.0 * self.scale).round());
+        (w, h)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuSection {
     Applications,
@@ -1093,5 +1206,53 @@ mod tests {
         assert!(!names2.contains(&"LoopBack"));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn menu_metrics_preserves_1x_baseline_and_scales_to_native_hidpi_menu_font() {
+        let m1 = MenuMetrics::from_font_size(12.0);
+        assert_eq!(m1.item_font, 12.0);
+        assert_eq!(m1.row_h, 28.0);
+        assert_eq!(m1.context_row_h, 30.0);
+        assert_eq!(m1.tab_h, 26.0);
+        assert_eq!(m1.search_h, 28.0);
+        assert_eq!(m1.icon_size, 18.0);
+        assert_eq!(m1.renku_menu_size(1920.0, 1080.0), (380.0, 464.0));
+        assert_eq!(m1.clock_menu_size(), (264.0, 166.0));
+        assert_eq!(m1.app_context_menu_size(4).0, 204.0);
+        assert_eq!(m1.overflow_menu_size(5, false).0, 236.0);
+
+        // 2880x1800 Retina Mac (app_server auto ui_scale = 1.5 -> native menu font = 18.0 px)
+        let m15 = MenuMetrics::from_font_size(18.0);
+        assert_eq!(m15.item_font, 18.0);
+        assert!(m15.row_h >= m15.item_font + 16.0);
+        assert!(m15.tab_font >= 16.0 && m15.footer_font >= 16.0);
+        assert!(m15.badge_font >= 14.0);
+        assert!(m15.icon_size >= 24.0 && m15.icon_size <= 32.0);
+        let (w15, h15) = m15.renku_menu_size(2880.0, 1800.0);
+        assert_eq!((w15, h15), (570.0, 696.0));
+        assert!(m15.pane_width(w15) > 500.0);
+        assert!(m15.pos_card_width(w15) * 2.0 + 6.0 <= w15 - 20.0);
+        assert_eq!(m15.clock_menu_size(), (396.0, 249.0));
+    }
+
+    #[test]
+    fn menu_metrics_clamps_extreme_or_non_finite_fonts_and_small_screens() {
+        let m_nan = MenuMetrics::from_font_size(f32::NAN);
+        assert_eq!(m_nan.item_font, 12.0);
+
+        let m_lo = MenuMetrics::from_font_size(2.0);
+        assert_eq!(m_lo.item_font, 10.0);
+        assert!(m_lo.row_h >= 24.0);
+
+        let m_hi = MenuMetrics::from_font_size(99.0);
+        assert_eq!(m_hi.item_font, 24.0);
+        assert!(m_hi.icon_size <= 32.0);
+
+        // Small screen clamping must never overflow viewport
+        let (w_small, h_small) = m_hi.renku_menu_size(640.0, 480.0);
+        assert!(w_small <= 640.0 - 32.0);
+        assert!(h_small <= 480.0 - 80.0);
+        assert!(w_small >= 320.0 && h_small >= 320.0);
     }
 }

@@ -20,7 +20,6 @@ pub const HAIKU_GOLD_HEX: u32 = 0xFFCB00;
 pub const RENKU_BLUE_HEX: u32 = 0x336698;
 pub const RUBY_BADGE_HEX: u32 = 0xE5534B;
 pub const DRAG_THRESHOLD_PX: f32 = 10.0;
-pub const MENU_PANE_WIDTH: f32 = 358.0;
 pub const VISIBLE_MENU_ROOT_ROWS: usize = 11;
 pub const VISIBLE_MENU_FOLDER_ROWS: usize = 10;
 pub const MAX_APP_ICON_CACHE: usize = 256;

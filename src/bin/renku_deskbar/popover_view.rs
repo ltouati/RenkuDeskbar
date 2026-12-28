@@ -10,9 +10,8 @@
 
 use crate::model::DeskbarModel;
 use crate::types::{
-    ContextMenuTarget, HAIKU_GOLD_HEX, MENU_PANE_WIDTH, MenuPaneLabels, Palette, PopoverMode,
-    PreparedMenuPane, PreviewContent, RENKU_BLUE_HEX, RUBY_BADGE_HEX, render_app_fallback_badge,
-    rgb_alpha,
+    ContextMenuTarget, HAIKU_GOLD_HEX, MenuPaneLabels, Palette, PopoverMode, PreparedMenuPane,
+    PreviewContent, RENKU_BLUE_HEX, RUBY_BADGE_HEX, render_app_fallback_badge, rgb_alpha,
 };
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -29,7 +28,7 @@ use renku_deskbar::icons::{DeskbarIcon, deskbar_icon_image};
 use renku_kit::animation::{AnimColor, Motion, RenkuAnimateExt, ms};
 use std::collections::HashMap;
 use renku_deskbar::menu::{
-    MENU_SLIDE_DURATION_SECS, MenuSection, eval_menu_slide, is_unsafe_ui_char,
+    MENU_SLIDE_DURATION_SECS, MenuMetrics, MenuSection, eval_menu_slide, is_unsafe_ui_char,
 };
 use renku_deskbar::pinned::{PinnedApp, RunningAppEntry};
 use renku_deskbar::position::{DeskbarPosition, ScreenRect};
@@ -510,8 +509,12 @@ impl PopoverView {
         search_active: bool,
         selected_rel: Option<usize>,
         p: Palette,
+        mm: MenuMetrics,
         labels: &MenuPaneLabels,
     ) -> gpui::AnyElement {
+        let icon_u32 = mm.icon_size as u32;
+        let chevron_u32 = (mm.small_icon_size - 1.0).max(12.0) as u32;
+        let back_icon_u32 = (mm.small_icon_size + 1.0).round() as u32;
         let mut pane_col = div()
             .flex_1()
             .w_full()
@@ -524,7 +527,7 @@ impl PopoverView {
             let mut back_row = div()
                 .id(("db-menu-back", pane_tag))
                 .w_full()
-                .h(px(28.0))
+                .h(px(mm.row_h))
                 .px(px(6.0))
                 .rounded(px(5.0))
                 .bg(rgba(p.pill_bg_rgba))
@@ -533,10 +536,14 @@ impl PopoverView {
                 .items_center()
                 .gap(px(6.0))
                 .child(
-                    img(deskbar_icon_image(DeskbarIcon::ChevronLeft, 14, p.text))
-                        .w(px(14.0))
-                        .h(px(14.0))
-                        .flex_shrink_0(),
+                    img(deskbar_icon_image(
+                        DeskbarIcon::ChevronLeft,
+                        back_icon_u32,
+                        p.text,
+                    ))
+                    .w(px(back_icon_u32 as f32))
+                    .h(px(back_icon_u32 as f32))
+                    .flex_shrink_0(),
                 )
                 .child(
                     div()
@@ -544,7 +551,7 @@ impl PopoverView {
                         .min_w_0()
                         .overflow_hidden()
                         .whitespace_nowrap()
-                        .text_size(px(12.5))
+                        .text_size(px(mm.heading_font))
                         .text_color(rgb(p.text))
                         .child(SharedString::from(title.clone())),
                 )
@@ -554,7 +561,7 @@ impl PopoverView {
                         .py(px(1.0))
                         .rounded(px(4.0))
                         .bg(rgba(p.btn_hover_rgba))
-                        .text_size(px(10.0))
+                        .text_size(px(mm.badge_font))
                         .text_color(rgb(p.subtext))
                         .flex_shrink_0()
                         .child(SharedString::from(pane.total_entries.to_string())),
@@ -609,7 +616,7 @@ impl PopoverView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(12.0))
+                    .text_size(px(mm.item_font))
                     .text_color(rgb(p.subtext))
                     .child(SharedString::from(empty_msg)),
             );
@@ -620,7 +627,7 @@ impl PopoverView {
                 let mut row = div()
                     .id(("db-menu-entry", row_id))
                     .w_full()
-                    .h(px(28.0))
+                    .h(px(mm.row_h))
                     .px(px(8.0))
                     .rounded(px(5.0))
                     .when(is_selected, |d| {
@@ -650,14 +657,18 @@ impl PopoverView {
                     }
                     let folder_icon = if let Some(ic) = &entry.icon {
                         img(ImageSource::Render(ic.clone()))
-                            .w(px(18.0))
-                            .h(px(18.0))
+                            .w(px(mm.icon_size))
+                            .h(px(mm.icon_size))
                             .flex_shrink_0()
                     } else {
-                        img(deskbar_icon_image(DeskbarIcon::Folder, 18, HAIKU_GOLD_HEX))
-                            .w(px(18.0))
-                            .h(px(18.0))
-                            .flex_shrink_0()
+                        img(deskbar_icon_image(
+                            DeskbarIcon::Folder,
+                            icon_u32,
+                            HAIKU_GOLD_HEX,
+                        ))
+                        .w(px(mm.icon_size))
+                        .h(px(mm.icon_size))
+                        .flex_shrink_0()
                     };
                     row = row
                         .child(folder_icon)
@@ -667,7 +678,7 @@ impl PopoverView {
                                 .min_w_0()
                                 .overflow_hidden()
                                 .whitespace_nowrap()
-                                .text_size(px(12.0))
+                                .text_size(px(mm.item_font))
                                 .text_color(rgb(p.text))
                                 .child(SharedString::from(entry.name.clone())),
                         )
@@ -680,18 +691,18 @@ impl PopoverView {
                                 .flex_shrink_0()
                                 .child(
                                     div()
-                                        .text_size(px(10.5))
+                                        .text_size(px(mm.badge_font))
                                         .text_color(rgb(p.subtext))
                                         .child(SharedString::from(entry.child_count.to_string())),
                                 )
                                 .child(
                                     img(deskbar_icon_image(
                                         DeskbarIcon::ChevronRight,
-                                        12,
+                                        chevron_u32,
                                         p.subtext,
                                     ))
-                                    .w(px(12.0))
-                                    .h(px(12.0)),
+                                    .w(px(chevron_u32 as f32))
+                                    .h(px(chevron_u32 as f32)),
                                 ),
                         );
                 } else {
@@ -710,8 +721,8 @@ impl PopoverView {
                     if let Some(ic) = &entry.icon {
                         row = row.child(
                             img(ImageSource::Render(ic.clone()))
-                                .w(px(18.0))
-                                .h(px(18.0))
+                                .w(px(mm.icon_size))
+                                .h(px(mm.icon_size))
                                 .flex_shrink_0(),
                         );
                     }
@@ -721,7 +732,7 @@ impl PopoverView {
                             .min_w_0()
                             .overflow_hidden()
                             .whitespace_nowrap()
-                            .text_size(px(12.0))
+                            .text_size(px(mm.item_font))
                             .text_color(rgb(p.text))
                             .child(SharedString::from(entry.name.clone())),
                     );
@@ -738,7 +749,7 @@ impl PopoverView {
                             } else {
                                 0x0000_0000
                             }))
-                            .text_size(px(10.0))
+                            .text_size(px(mm.badge_font))
                             .text_color(rgb(if is_pinned {
                                 p.pin_badge_fg
                             } else {
@@ -888,6 +899,8 @@ impl PopoverView {
     ) -> gpui::AnyElement {
         let (
             p,
+            mm,
+            menu_w,
             cur_pos,
             always_on_top,
             auto_hide,
@@ -914,6 +927,8 @@ impl PopoverView {
             request_next_frame,
         ) = self.model.update(cx, |st, _| {
             let p = st.palette();
+            let mm = st.menu_metrics();
+            let (menu_w, _) = mm.renku_menu_size(st.screen.bounds.w, st.screen.bounds.h);
             let cur_pos = st.settings.position;
             let always_on_top = st.settings.always_on_top;
             let auto_hide = st.settings.auto_hide;
@@ -965,7 +980,7 @@ impl PopoverView {
                     let u = anim.frozen_progress.unwrap_or_else(|| {
                         anim.started_at.elapsed().as_secs_f32() / MENU_SLIDE_DURATION_SECS
                     });
-                    let pose = eval_menu_slide(anim.direction, u, MENU_PANE_WIDTH);
+                    let pose = eval_menu_slide(anim.direction, u, mm.pane_width(menu_w));
                     if pose.finished && anim.frozen_progress.is_none() {
                         clear_slide = true;
                     } else {
@@ -983,6 +998,8 @@ impl PopoverView {
             let keyboard_active = st.menu_keyboard_active;
             (
                 p,
+                mm,
+                menu_w,
                 cur_pos,
                 always_on_top,
                 auto_hide,
@@ -1014,6 +1031,9 @@ impl PopoverView {
             window.request_animation_frame();
         }
 
+        let small_icon_u32 = mm.small_icon_size as u32;
+        let icon_u32 = mm.icon_size as u32;
+
         let make_tab = |id: &'static str, label: String, tab: MenuSection| {
             let active = section == tab;
             let tab_bg = if active {
@@ -1026,7 +1046,7 @@ impl PopoverView {
                 .id(id)
                 .cursor_pointer()
                 .flex_grow(1.0)
-                .h(px(26.0))
+                .h(px(mm.tab_h))
                 .px(px(7.0))
                 .rounded(px(5.0))
                 .bg(rgba(tab_bg))
@@ -1034,7 +1054,7 @@ impl PopoverView {
                 .items_center()
                 .justify_center()
                 .whitespace_nowrap()
-                .text_size(px(11.0))
+                .text_size(px(mm.tab_font))
                 .text_color(rgb(if active { 0xFFFFFF } else { p.text }))
                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                     cx.stop_propagation();
@@ -1095,7 +1115,7 @@ impl PopoverView {
             let mut search_bar = div()
                 .id("db-menu-search-bar")
                 .w_full()
-                .h(px(28.0))
+                .h(px(mm.search_h))
                 .px(px(8.0))
                 .rounded(px(6.0))
                 .bg(rgba(p.pill_bg_rgba))
@@ -1111,10 +1131,14 @@ impl PopoverView {
                 .gap(px(6.0))
                 .flex_shrink_0()
                 .child(
-                    img(deskbar_icon_image(DeskbarIcon::Spotlight, 13, p.subtext))
-                        .w(px(13.0))
-                        .h(px(13.0))
-                        .flex_shrink_0(),
+                    img(deskbar_icon_image(
+                        DeskbarIcon::Spotlight,
+                        small_icon_u32,
+                        p.subtext,
+                    ))
+                    .w(px(mm.small_icon_size))
+                    .h(px(mm.small_icon_size))
+                    .flex_shrink_0(),
                 )
                 .child(
                     div()
@@ -1122,7 +1146,7 @@ impl PopoverView {
                         .min_w_0()
                         .overflow_hidden()
                         .whitespace_nowrap()
-                        .text_size(px(11.5))
+                        .text_size(px(mm.search_font))
                         .text_color(rgb(if search_active { p.text } else { p.subtext }))
                         .child(SharedString::from(if search_active {
                             menu_search.clone()
@@ -1165,6 +1189,7 @@ impl PopoverView {
         }
 
         if section == MenuSection::Position {
+            let pos_card_w = mm.pos_card_width(menu_w);
             let mut pos_grid = div()
                 .w_full()
                 .flex()
@@ -1178,8 +1203,8 @@ impl PopoverView {
                     div()
                         .id(("db-pos-opt", pos.to_haiku_location() as usize))
                         .cursor_pointer()
-                        .w(px(174.0))
-                        .h(px(38.0))
+                        .w(px(pos_card_w))
+                        .h(px(mm.pos_card_h))
                         .px(px(9.0))
                         .rounded(px(6.0))
                         .bg(rgba(if selected {
@@ -1205,15 +1230,15 @@ impl PopoverView {
                         .child(
                             img(deskbar_icon_image(
                                 DeskbarIcon::PositionGlyph(pos),
-                                18,
+                                icon_u32,
                                 p.text,
                             ))
-                            .w(px(18.0))
-                            .h(px(18.0)),
+                            .w(px(mm.icon_size))
+                            .h(px(mm.icon_size)),
                         )
                         .child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(px(mm.search_font))
                                 .text_color(rgb(p.text))
                                 .child(SharedString::from(label)),
                         ),
@@ -1228,7 +1253,7 @@ impl PopoverView {
                         .id(id)
                         .cursor_pointer()
                         .w_full()
-                        .h(px(30.0))
+                        .h(px(mm.context_row_h))
                         .px(px(10.0))
                         .rounded(px(6.0))
                         .hover(|s| s.bg(rgba(p.btn_hover_rgba)))
@@ -1242,7 +1267,7 @@ impl PopoverView {
                         })
                         .child(
                             div()
-                                .text_size(px(12.0))
+                                .text_size(px(mm.item_font))
                                 .text_color(rgb(p.text))
                                 .child(SharedString::from(label)),
                         )
@@ -1320,7 +1345,7 @@ impl PopoverView {
                         .id("db-open-prefs")
                         .cursor_pointer()
                         .w_full()
-                        .h(px(30.0))
+                        .h(px(mm.context_row_h))
                         .px(px(10.0))
                         .rounded(px(6.0))
                         .bg(rgba(p.pill_bg_rgba))
@@ -1340,14 +1365,18 @@ impl PopoverView {
                         })
                         .child(
                             div()
-                                .text_size(px(12.0))
+                                .text_size(px(mm.item_font))
                                 .text_color(rgb(p.text))
                                 .child(SharedString::from(tr_deskbar_prefs)),
                         )
                         .child(
-                            img(deskbar_icon_image(DeskbarIcon::ChevronRight, 13, p.subtext))
-                                .w(px(13.0))
-                                .h(px(13.0)),
+                            img(deskbar_icon_image(
+                                DeskbarIcon::ChevronRight,
+                                small_icon_u32,
+                                p.subtext,
+                            ))
+                            .w(px(mm.small_icon_size))
+                            .h(px(mm.small_icon_size)),
                         ),
                 );
         } else if let Some(in_pane) = active_pane {
@@ -1363,6 +1392,7 @@ impl PopoverView {
                 search_active,
                 sel_rel,
                 p,
+                mm,
                 &pane_labels,
             );
             if let Some((pose, out_pane)) = slide_render {
@@ -1374,6 +1404,7 @@ impl PopoverView {
                     false,
                     None,
                     p,
+                    mm,
                     &pane_labels,
                 );
                 body = body.child(
@@ -1444,13 +1475,17 @@ impl PopoverView {
                         }
                     })
                     .child(
-                        img(deskbar_icon_image(DeskbarIcon::RenkuLeaf, 13, p.text))
-                            .w(px(13.0))
-                            .h(px(13.0)),
+                        img(deskbar_icon_image(
+                            DeskbarIcon::RenkuLeaf,
+                            small_icon_u32,
+                            p.text,
+                        ))
+                        .w(px(mm.small_icon_size))
+                        .h(px(mm.small_icon_size)),
                     )
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(px(mm.footer_font))
                             .text_color(rgb(p.text))
                             .whitespace_nowrap()
                             .child(SharedString::from(tr_about)),
@@ -1487,13 +1522,17 @@ impl PopoverView {
                                 }
                             })
                             .child(
-                                img(deskbar_icon_image(DeskbarIcon::Restart, 13, p.text))
-                                    .w(px(13.0))
-                                    .h(px(13.0)),
+                                img(deskbar_icon_image(
+                                    DeskbarIcon::Restart,
+                                    small_icon_u32,
+                                    p.text,
+                                ))
+                                .w(px(mm.small_icon_size))
+                                .h(px(mm.small_icon_size)),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.0))
+                                    .text_size(px(mm.footer_font))
                                     .text_color(rgb(p.text))
                                     .whitespace_nowrap()
                                     .child(SharedString::from(tr_restart)),
@@ -1524,13 +1563,17 @@ impl PopoverView {
                                 }
                             })
                             .child(
-                                img(deskbar_icon_image(DeskbarIcon::Power, 13, RUBY_BADGE_HEX))
-                                    .w(px(13.0))
-                                    .h(px(13.0)),
+                                img(deskbar_icon_image(
+                                    DeskbarIcon::Power,
+                                    small_icon_u32,
+                                    RUBY_BADGE_HEX,
+                                ))
+                                .w(px(mm.small_icon_size))
+                                .h(px(mm.small_icon_size)),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.0))
+                                    .text_size(px(mm.footer_font))
                                     .text_color(rgb(p.text))
                                     .whitespace_nowrap()
                                     .child(SharedString::from(tr_shutdown)),
@@ -1555,10 +1598,11 @@ impl PopoverView {
     }
 
     fn render_clock_context_menu(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let (p, show_date, show_seconds, tr_time_prefs, tr_show_date, tr_show_secs, tr_db_prefs) = {
+        let (p, mm, show_date, show_seconds, tr_time_prefs, tr_show_date, tr_show_secs, tr_db_prefs) = {
             let st = self.model.read(cx);
             (
                 st.palette(),
+                st.menu_metrics(),
                 st.settings.show_date,
                 st.settings.show_seconds,
                 st.catalog.tr("Time Preferences…").to_string(),
@@ -1576,7 +1620,7 @@ impl PopoverView {
                 .id(id)
                 .cursor_pointer()
                 .w_full()
-                .h(px(30.0))
+                .h(px(mm.context_row_h))
                 .px(px(10.0))
                 .rounded(px(5.0))
                 .hover(|s| s.bg(rgba(p.btn_hover_rgba)))
@@ -1590,7 +1634,7 @@ impl PopoverView {
                 })
                 .child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(px(mm.item_font))
                         .text_color(rgb(p.text))
                         .child(SharedString::from(label)),
                 )
@@ -1680,8 +1724,9 @@ impl PopoverView {
         const MAX_VISIBLE_OVERFLOW: usize = 10;
         let total = items.len();
         let max_scroll = total.saturating_sub(MAX_VISIBLE_OVERFLOW);
-        let (p, total_pins, scroll, rows) = self.model.update(cx, |st, _| {
+        let (p, mm, total_pins, scroll, rows) = self.model.update(cx, |st, _| {
             let p = st.palette();
+            let mm = st.menu_metrics();
             let total_pins = st.pinned_slots.len();
             let scroll = st.overflow_scroll.min(max_scroll);
             st.overflow_scroll = scroll;
@@ -1695,7 +1740,7 @@ impl PopoverView {
                     (i, app, ic)
                 })
                 .collect();
-            (p, total_pins, scroll, rows)
+            (p, mm, total_pins, scroll, rows)
         });
 
         let mut list = div()
@@ -1744,7 +1789,7 @@ impl PopoverView {
                 .id(("db-ov-row", idx))
                 .cursor_pointer()
                 .w_full()
-                .h(px(30.0))
+                .h(px(mm.context_row_h))
                 .px(px(8.0))
                 .rounded(px(5.0))
                 .bg(rgba(if app.active {
@@ -1811,12 +1856,12 @@ impl PopoverView {
             if let Some(ic) = icon_opt {
                 row = row.child(
                     img(ImageSource::Render(ic))
-                        .w(px(18.0))
-                        .h(px(18.0))
+                        .w(px(mm.icon_size))
+                        .h(px(mm.icon_size))
                         .flex_shrink_0(),
                 );
             } else {
-                row = row.child(render_app_fallback_badge(&app.name, 18.0));
+                row = row.child(render_app_fallback_badge(&app.name, mm.icon_size));
             }
             row = row.child(
                 div()
@@ -1824,7 +1869,7 @@ impl PopoverView {
                     .min_w_0()
                     .overflow_hidden()
                     .whitespace_nowrap()
-                    .text_size(px(12.0))
+                    .text_size(px(mm.item_font))
                     .text_color(rgb(p.text))
                     .child(SharedString::from(app.name)),
             );
@@ -1840,7 +1885,7 @@ impl PopoverView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(10.0))
+                    .text_size(px(mm.badge_font))
                     .text_color(rgb(p.subtext))
                     .child(SharedString::from(format!(
                         "{}–{} / {}",
@@ -1859,7 +1904,7 @@ impl PopoverView {
         target: ContextMenuTarget,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let (p, tr_open, tr_new, tr_pin, tr_earlier, tr_later, tr_quit) = {
+        let (p, mm, tr_open, tr_new, tr_pin, tr_earlier, tr_later, tr_quit) = {
             let st = self.model.read(cx);
             let pin = if target.is_pinned {
                 st.catalog.tr("Unpin").to_string()
@@ -1868,6 +1913,7 @@ impl PopoverView {
             };
             (
                 st.palette(),
+                st.menu_metrics(),
                 st.catalog.tr("Open").to_string(),
                 st.catalog.tr("New Window").to_string(),
                 pin,
@@ -1883,7 +1929,7 @@ impl PopoverView {
                     .id(id)
                     .cursor_pointer()
                     .w_full()
-                    .h(px(28.0))
+                    .h(px(mm.row_h))
                     .px(px(10.0))
                     .rounded(px(5.0))
                     .hover(|s| {
@@ -1895,7 +1941,7 @@ impl PopoverView {
                     })
                     .flex()
                     .items_center()
-                    .text_size(px(12.0))
+                    .text_size(px(mm.item_font))
                     .text_color(rgb(if danger { RUBY_BADGE_HEX } else { p.text }))
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                         cx.stop_propagation();
@@ -1921,7 +1967,7 @@ impl PopoverView {
                     .mb(px(3.0))
                     .border_b_1()
                     .border_color(rgb(p.footer_sep))
-                    .text_size(px(12.0))
+                    .text_size(px(mm.item_font))
                     .text_color(rgb(p.subtext))
                     .overflow_hidden()
                     .whitespace_nowrap()

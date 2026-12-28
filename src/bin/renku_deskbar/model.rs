@@ -19,8 +19,9 @@ use renku_deskbar::live_preview::{
     LivePreviewWorker, live_preview_interval_ms, sampled_bgra_hash,
 };
 use renku_deskbar::menu::{
-    MenuAppEntry, MenuFolderNav, MenuSection, MenuSlideDirection, RecentCategory, RecentItem,
-    filter_menu_entries, is_unsafe_ui_char, load_system_applications, load_system_preferences,
+    MenuAppEntry, MenuFolderNav, MenuMetrics, MenuSection, MenuSlideDirection, RecentCategory,
+    RecentItem, filter_menu_entries, is_unsafe_ui_char, load_system_applications,
+    load_system_preferences,
 };
 use renku_deskbar::pinned::{
     PinnedApp, PinnedSlot, PinnedStore, RunningAppEntry, merge_pinned_and_running,
@@ -84,6 +85,7 @@ pub struct DeskbarModel {
     pub menu_apps: Vec<MenuAppEntry>,
     pub menu_prefs: Vec<MenuAppEntry>,
     pub menu_recent: Vec<RecentItem>,
+    pub menu_font_size: f32,
     pub menu_search: String,
     pub menu_selected_idx: usize,
     pub menu_keyboard_active: bool,
@@ -106,6 +108,14 @@ impl DeskbarModel {
     pub fn palette(&self) -> Palette {
         let dark = self.force_dark.unwrap_or(self.tray.is_dark);
         Palette::for_mode(dark)
+    }
+
+    pub fn menu_metrics(&self) -> MenuMetrics {
+        MenuMetrics::from_font_size(self.menu_font_size)
+    }
+
+    pub fn refresh_menu_font_size(&mut self) {
+        self.menu_font_size = renku_kit::HaikuTheme::from_system().plain_font_size;
     }
 
     pub fn icon_for(&mut self, path: &str, signature: &str) -> Option<Arc<RenderImage>> {
@@ -990,9 +1000,11 @@ impl DeskbarModel {
         }
         let _ = self.hover_ctrl.dismiss();
         self.stash_preview_thumbnails();
+        self.refresh_menu_font_size();
         self.refresh_menus();
         self.reset_menu_navigation();
-        let (pw, ph) = (380.0f32, 464.0f32);
+        let mm = self.menu_metrics();
+        let (pw, ph) = mm.renku_menu_size(self.screen.bounds.w, self.screen.bounds.h);
         let pop_rect = compute_popover_rect(
             self.screen.bounds,
             self.base_bar_rect,
@@ -1015,7 +1027,8 @@ impl DeskbarModel {
         }
         let _ = self.hover_ctrl.dismiss();
         self.stash_preview_thumbnails();
-        let (pw, ph) = (264.0f32, 166.0f32);
+        self.refresh_menu_font_size();
+        let (pw, ph) = self.menu_metrics().clock_menu_size();
         let pop_rect = compute_popover_rect(
             self.screen.bounds,
             self.base_bar_rect,
@@ -1044,11 +1057,11 @@ impl DeskbarModel {
         }
         let _ = self.hover_ctrl.dismiss();
         self.stash_preview_thumbnails();
+        self.refresh_menu_font_size();
         self.overflow_scroll = 0;
         let has_scroll = items.len() > 10;
         let rows = items.len().min(10);
-        let pw = 236.0f32;
-        let ph = (rows as f32 * 32.0 + if has_scroll { 40.0 } else { 22.0 }).clamp(56.0, 362.0);
+        let (pw, ph) = self.menu_metrics().overflow_menu_size(rows, has_scroll);
         let pop_rect = compute_popover_rect(
             self.screen.bounds,
             self.base_bar_rect,
@@ -1071,9 +1084,9 @@ impl DeskbarModel {
         }
         let _ = self.hover_ctrl.dismiss();
         self.stash_preview_thumbnails();
+        self.refresh_menu_font_size();
         let rows = 3 + usize::from(target.is_pinned) * 2 + usize::from(target.running);
-        let pw = 204.0f32;
-        let ph = (rows as f32 * 30.0 + 44.0).clamp(136.0, 260.0);
+        let (pw, ph) = self.menu_metrics().app_context_menu_size(rows);
         let pop_rect = compute_popover_rect(
             self.screen.bounds,
             self.base_bar_rect,
