@@ -324,33 +324,62 @@ fn is_executable_file(path: &std::path::Path) -> bool {
     }
 }
 
+struct ScanState {
+    visited: HashSet<PathBuf>,
+    budget: usize,
+    inspect_budget: usize,
+    excluded_fallback_targets: HashSet<PathBuf>,
+}
+
+impl ScanState {
+    fn new() -> Self {
+        Self {
+            visited: HashSet::new(),
+            budget: MAX_MENU_ENTRIES,
+            inspect_budget: MAX_INSPECTED_ENTRIES,
+            excluded_fallback_targets: HashSet::new(),
+        }
+    }
+}
+
+fn collect_canonical_targets(entries: &[MenuAppEntry], out: &mut HashSet<PathBuf>) {
+    for entry in entries {
+        if entry.is_folder {
+            collect_canonical_targets(&entry.children, out);
+        } else if let Ok(canon) = fs::canonicalize(&entry.path) {
+            out.insert(canon);
+        } else {
+            out.insert(PathBuf::from(&entry.path));
+        }
+    }
+}
+
 fn scan_level(
     menu_dirs: &[PathBuf],
     flat_fallback_dirs: &[PathBuf],
     is_preference: bool,
     depth: usize,
-    visited: &mut HashSet<PathBuf>,
-    budget: &mut usize,
-    inspect_budget: &mut usize,
+    state: &mut ScanState,
 ) -> Vec<MenuAppEntry> {
-    if *budget == 0 || *inspect_budget == 0 {
+    if state.budget == 0 || state.inspect_budget == 0 {
         return Vec::new();
     }
     let mut folders: BTreeMap<String, (String, PathBuf, Vec<PathBuf>)> = BTreeMap::new();
     let mut apps: BTreeMap<String, MenuAppEntry> = BTreeMap::new();
+    let mut seen_targets: HashSet<PathBuf> = HashSet::new();
 
     for dir in menu_dirs {
-        if *budget == 0 || *inspect_budget == 0 {
+        if state.budget == 0 || state.inspect_budget == 0 {
             break;
         }
         let Ok(entries) = fs::read_dir(dir) else {
             continue;
         };
         for entry in entries.flatten() {
-            if *budget == 0 || *inspect_budget == 0 {
+            if state.budget == 0 || state.inspect_budget == 0 {
                 break;
             }
-            *inspect_budget -= 1;
+            state.inspect_budget -= 1;
             let path = entry.path();
             let Some(raw_name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
@@ -367,13 +396,13 @@ fn scan_level(
             if target.is_dir() {
                 if depth < MAX_MENU_DEPTH {
                     let is_new = !folders.contains_key(&key);
-                    if is_new && *budget == 0 {
+                    if is_new && state.budget == 0 {
                         break;
                     }
                     // Later overlay folder replaces any earlier app with the same name
                     apps.remove(&key);
                     if is_new {
-                        *budget -= 1;
+                        state.budget -= 1;
                     }
                     let slot = folders
                         .entry(key)
@@ -386,14 +415,15 @@ fn scan_level(
                 }
             } else if target.is_file() {
                 let is_new = !apps.contains_key(&key);
-                if is_new && *budget == 0 {
+                if is_new && state.budget == 0 {
                     break;
                 }
                 // Later overlay app replaces any earlier folder with the same name
                 folders.remove(&key);
                 if is_new {
-                    *budget -= 1;
+                    state.budget -= 1;
                 }
+                seen_targets.insert(target.clone());
                 apps.insert(
                     key,
                     MenuAppEntry {
@@ -409,20 +439,20 @@ fn scan_level(
     }
 
     // Flat fallback directories (e.g. `/boot/system/apps`) contribute only direct
-    // executables so internal app bundle folders like `Pe/` and non-executable
-    // data files are never exposed in the menu.
+    // executables not already linked under any display name in `menu_dirs` or
+    // another top-level Deskbar category (`Desktop applets`, `Demos`, `Preferences`).
     for dir in flat_fallback_dirs {
-        if *budget == 0 || *inspect_budget == 0 {
+        if state.budget == 0 || state.inspect_budget == 0 {
             break;
         }
         let Ok(entries) = fs::read_dir(dir) else {
             continue;
         };
         for entry in entries.flatten() {
-            if *budget == 0 || *inspect_budget == 0 {
+            if state.budget == 0 || state.inspect_budget == 0 {
                 break;
             }
-            *inspect_budget -= 1;
+            state.inspect_budget -= 1;
             let path = entry.path();
             let Some(raw_name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
@@ -437,12 +467,16 @@ fn scan_level(
             if !is_executable_file(&target) {
                 continue;
             }
+            if seen_targets.contains(&target) || state.excluded_fallback_targets.contains(&target) {
+                continue;
+            }
             let key = name.to_ascii_lowercase();
             if !folders.contains_key(&key) && !apps.contains_key(&key) {
-                if *budget == 0 {
+                if state.budget == 0 {
                     break;
                 }
-                *budget -= 1;
+                state.budget -= 1;
+                seen_targets.insert(target.clone());
                 apps.insert(
                     key,
                     MenuAppEntry {
@@ -464,22 +498,14 @@ fn scan_level(
     for (_key, (name, display_path, sub_dirs)) in folders {
         let mut child_dirs = Vec::new();
         for sd in sub_dirs {
-            if visited.insert(sd.clone()) {
+            if state.visited.insert(sd.clone()) {
                 child_dirs.push(sd);
             }
         }
-        let children = if child_dirs.is_empty() || *budget == 0 || *inspect_budget == 0 {
+        let children = if child_dirs.is_empty() || state.budget == 0 || state.inspect_budget == 0 {
             Vec::new()
         } else {
-            scan_level(
-                &child_dirs,
-                &[],
-                is_preference,
-                depth + 1,
-                visited,
-                budget,
-                inspect_budget,
-            )
+            scan_level(&child_dirs, &[], is_preference, depth + 1, state)
         };
         result.push(MenuAppEntry {
             name,
@@ -495,30 +521,20 @@ fn scan_level(
 
 /// Scans Deskbar menu overlay directories recursively (merging matching folders
 /// such as `Linux` across system and user layers) plus optional flat fallback
-/// executable directories, sharing caller-owned `visited`/`budget`/`inspect_budget`.
+/// executable directories, sharing caller-owned `ScanState`.
 fn scan_menu_tree_with_state(
     menu_dirs: &[PathBuf],
     flat_fallback_dirs: &[PathBuf],
     is_preference: bool,
     start_depth: usize,
-    visited: &mut HashSet<PathBuf>,
-    budget: &mut usize,
-    inspect_budget: &mut usize,
+    state: &mut ScanState,
 ) -> Vec<MenuAppEntry> {
     for d in menu_dirs {
         if let Ok(canon) = fs::canonicalize(d) {
-            visited.insert(canon);
+            state.visited.insert(canon);
         }
     }
-    scan_level(
-        menu_dirs,
-        flat_fallback_dirs,
-        is_preference,
-        start_depth,
-        visited,
-        budget,
-        inspect_budget,
-    )
+    scan_level(menu_dirs, flat_fallback_dirs, is_preference, start_depth, state)
 }
 
 /// Scans Deskbar menu overlay directories recursively (merging matching folders
@@ -529,18 +545,8 @@ pub fn scan_menu_tree(
     flat_fallback_dirs: &[PathBuf],
     is_preference: bool,
 ) -> Vec<MenuAppEntry> {
-    let mut visited = HashSet::new();
-    let mut budget = MAX_MENU_ENTRIES;
-    let mut inspect_budget = MAX_INSPECTED_ENTRIES;
-    scan_menu_tree_with_state(
-        menu_dirs,
-        flat_fallback_dirs,
-        is_preference,
-        0,
-        &mut visited,
-        &mut budget,
-        &mut inspect_budget,
-    )
+    let mut state = ScanState::new();
+    scan_menu_tree_with_state(menu_dirs, flat_fallback_dirs, is_preference, 0, &mut state)
 }
 
 /// Scans Deskbar menu directories in priority order (later dirs win on duplicate
@@ -630,29 +636,19 @@ fn scan_haiku_menu_extras_with_state(
     applet_dirs: &[PathBuf],
     demo_dirs: &[PathBuf],
     user_menu_root: &std::path::Path,
-    visited: &mut HashSet<PathBuf>,
-    budget: &mut usize,
-    inspect_budget: &mut usize,
+    state: &mut ScanState,
 ) -> Vec<MenuAppEntry> {
-    if *budget == 0 || *inspect_budget == 0 {
+    if state.budget == 0 || state.inspect_budget == 0 {
         return Vec::new();
     }
     if let Ok(canon_root) = fs::canonicalize(user_menu_root) {
-        visited.insert(canon_root);
+        state.visited.insert(canon_root);
     }
 
     let mut extras = Vec::new();
-    let applets = scan_menu_tree_with_state(
-        applet_dirs,
-        &[],
-        false,
-        1,
-        visited,
-        budget,
-        inspect_budget,
-    );
-    if !applets.is_empty() && *budget > 0 {
-        *budget = budget.saturating_sub(1);
+    let applets = scan_menu_tree_with_state(applet_dirs, &[], false, 1, state);
+    if !applets.is_empty() && state.budget > 0 {
+        state.budget = state.budget.saturating_sub(1);
         extras.push(MenuAppEntry {
             name: "Desktop applets".to_string(),
             path: applet_dirs
@@ -664,17 +660,9 @@ fn scan_haiku_menu_extras_with_state(
             children: applets,
         });
     }
-    let demos = scan_menu_tree_with_state(
-        demo_dirs,
-        &[],
-        false,
-        1,
-        visited,
-        budget,
-        inspect_budget,
-    );
-    if !demos.is_empty() && *budget > 0 {
-        *budget = budget.saturating_sub(1);
+    let demos = scan_menu_tree_with_state(demo_dirs, &[], false, 1, state);
+    if !demos.is_empty() && state.budget > 0 {
+        state.budget = state.budget.saturating_sub(1);
         extras.push(MenuAppEntry {
             name: "Demos".to_string(),
             path: demo_dirs
@@ -690,16 +678,16 @@ fn scan_haiku_menu_extras_with_state(
     // Custom user items directly in ~/config/settings/deskbar/menu/ (excluding
     // the standard top-level category directories so nothing duplicates),
     // strictly sharing the global visited/budget/inspect_budget bounds (SEC-H1).
-    if *budget > 0
-        && *inspect_budget > 0
+    if state.budget > 0
+        && state.inspect_budget > 0
         && let Ok(entries) = fs::read_dir(user_menu_root)
     {
         let mut custom_map: BTreeMap<String, MenuAppEntry> = BTreeMap::new();
         for entry in entries.flatten().take(256) {
-            if *budget == 0 || *inspect_budget == 0 {
+            if state.budget == 0 || state.inspect_budget == 0 {
                 break;
             }
-            *inspect_budget -= 1;
+            state.inspect_budget -= 1;
             let path = entry.path();
             let Some(raw_name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
@@ -722,19 +710,11 @@ fn scan_haiku_menu_extras_with_state(
                 continue;
             };
             if target.is_dir() {
-                if !visited.insert(target.clone()) {
+                if !state.visited.insert(target.clone()) {
                     continue;
                 }
-                *budget -= 1;
-                let children = scan_level(
-                    std::slice::from_ref(&target),
-                    &[],
-                    false,
-                    1,
-                    visited,
-                    budget,
-                    inspect_budget,
-                );
+                state.budget -= 1;
+                let children = scan_level(std::slice::from_ref(&target), &[], false, 1, state);
                 custom_map.insert(
                     key,
                     MenuAppEntry {
@@ -746,7 +726,7 @@ fn scan_haiku_menu_extras_with_state(
                     },
                 );
             } else if target.is_file() {
-                *budget -= 1;
+                state.budget -= 1;
                 custom_map.insert(
                     key,
                     MenuAppEntry {
@@ -777,17 +757,8 @@ pub fn scan_haiku_menu_extras(
     demo_dirs: &[PathBuf],
     user_menu_root: &std::path::Path,
 ) -> Vec<MenuAppEntry> {
-    let mut visited = HashSet::new();
-    let mut budget = MAX_MENU_ENTRIES;
-    let mut inspect_budget = MAX_INSPECTED_ENTRIES;
-    scan_haiku_menu_extras_with_state(
-        applet_dirs,
-        demo_dirs,
-        user_menu_root,
-        &mut visited,
-        &mut budget,
-        &mut inspect_budget,
-    )
+    let mut state = ScanState::new();
+    scan_haiku_menu_extras_with_state(applet_dirs, demo_dirs, user_menu_root, &mut state)
 }
 
 pub fn load_system_applications() -> Vec<MenuAppEntry> {
@@ -802,19 +773,6 @@ pub fn load_system_applications() -> Vec<MenuAppEntry> {
         PathBuf::from("/boot/system/apps"),
         home.join("config/apps"),
     ];
-    let mut visited = HashSet::new();
-    let mut budget = MAX_MENU_ENTRIES;
-    let mut inspect_budget = MAX_INSPECTED_ENTRIES;
-    let mut entries = scan_menu_tree_with_state(
-        &menu_dirs,
-        &fallback_dirs,
-        false,
-        0,
-        &mut visited,
-        &mut budget,
-        &mut inspect_budget,
-    );
-
     let applet_dirs = vec![
         PathBuf::from("/boot/system/data/deskbar/menu/Desktop applets"),
         home.join("config/data/deskbar/menu/Desktop applets"),
@@ -827,14 +785,24 @@ pub fn load_system_applications() -> Vec<MenuAppEntry> {
         home.join("config/non-packaged/data/deskbar/menu/Demos"),
         home.join("config/settings/deskbar/menu/Demos"),
     ];
+    let mut state = ScanState::new();
+
+    // Scan Desktop applets, Demos, and Preferences first so `/boot/system/apps`
+    // fallback never duplicates binaries already categorized elsewhere (e.g.
+    // AirPrint in Preferences or NetworkStatus in Desktop applets).
     let extras = scan_haiku_menu_extras_with_state(
         &applet_dirs,
         &demo_dirs,
         &home.join("config/settings/deskbar/menu"),
-        &mut visited,
-        &mut budget,
-        &mut inspect_budget,
+        &mut state,
     );
+    collect_canonical_targets(&extras, &mut state.excluded_fallback_targets);
+    collect_canonical_targets(
+        &load_system_preferences(),
+        &mut state.excluded_fallback_targets,
+    );
+
+    let mut entries = scan_menu_tree_with_state(&menu_dirs, &fallback_dirs, false, 0, &mut state);
     let mut seen: HashSet<String> = entries
         .iter()
         .map(|e| e.name.to_ascii_lowercase())
@@ -942,6 +910,39 @@ mod tests {
         assert_eq!(nested.len(), 1);
         assert_eq!(nested[0].name, "NestedApp");
         assert!(resolve_folder_entries(&entries, &["Missing".to_string()]).is_none());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_menu_tree_deduplicates_spaced_symlink_against_flat_fallback_binary() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "renku_deskbar_menu_dedup_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let sys_menu = root.join("menu_apps");
+        let fallback_apps = root.join("sys_apps");
+        fs::create_dir_all(&sys_menu).unwrap();
+        fs::create_dir_all(&fallback_apps).unwrap();
+
+        let bin = fallback_apps.join("ControlCenter");
+        fs::write(&bin, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Deskbar menu symlink uses spaced display name pointing to ControlCenter
+        std::os::unix::fs::symlink(&bin, sys_menu.join("Control Center")).unwrap();
+
+        let entries = scan_menu_tree(&[sys_menu], &[fallback_apps], false);
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["Control Center"],
+            "fallback executable already linked under a spaced menu name must not appear twice"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
