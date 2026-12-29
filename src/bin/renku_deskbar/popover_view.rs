@@ -1229,7 +1229,10 @@ impl PopoverView {
                         .gap(px(8.0))
                         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                             cx.stop_propagation();
-                            m.update(cx, |s, cx| s.set_position(pos, true, cx));
+                            m.update(cx, |s, cx| {
+                                let expanded = s.settings.expanded;
+                                s.set_position(pos, expanded, cx);
+                            });
                         })
                         .child(
                             img(deskbar_icon_image(
@@ -2092,28 +2095,30 @@ impl Render for PopoverView {
             let _ = window.drop_image(img);
         }
 
-        let (mode, bar_pos, open_elapsed, popover_bg) = {
+        let (mode, bar_pos, open_elapsed, popover_bg, want_os_focus) = {
             let st = self.model.read(cx);
             (
                 st.popover.clone(),
                 st.settings.position,
                 st.popover_opened_at.elapsed().as_secs_f32(),
                 st.palette().popover_bg,
+                st.popover_wants_os_focus(),
             )
         };
 
-        if matches!(mode, PopoverMode::RenkuMenu { .. }) && !self.focus_handle.is_focused(window) {
-            window.focus(&self.focus_handle, cx);
-            // Activate native Window 1 once visible (after pending_reveal completes)
-            // and keep DeskbarModel::popover_focusable synchronized (M-NEW-2).
-            self.model.update(cx, |st, _| {
-                if bridge::set_popover_focusable(true) {
-                    st.popover_focusable = true;
-                }
-            });
-        }
-
         let is_hidden = matches!(mode, PopoverMode::Hidden);
+        if !is_hidden && !self.focus_handle.is_focused(window) {
+            window.focus(&self.focus_handle, cx);
+            if want_os_focus {
+                // Activate native Window 1 once visible (after pending_reveal completes)
+                // and keep DeskbarModel::popover_focusable synchronized (M-NEW-2).
+                self.model.update(cx, |st, _| {
+                    if bridge::set_popover_focusable(true) {
+                        st.popover_focusable = true;
+                    }
+                });
+            }
+        }
         let open_pose = if is_hidden || cx.reduce_motion() {
             eval_popover_open_anim(1.0, bar_pos)
         } else {
@@ -2170,6 +2175,7 @@ impl Render for PopoverView {
                             {
                                 s.menu_search.clear();
                                 s.menu_selected_idx = 0;
+                                s.menu_keyboard_active = false;
                                 s.menu_nav.set_scroll_offset(0);
                                 cx.notify();
                                 return;
@@ -2184,6 +2190,9 @@ impl Render for PopoverView {
                                 if !s.menu_search.is_empty() {
                                     s.menu_search.pop();
                                     s.menu_selected_idx = 0;
+                                    if s.menu_search.trim().is_empty() {
+                                        s.menu_keyboard_active = false;
+                                    }
                                     s.menu_nav.set_scroll_offset(0);
                                     cx.notify();
                                 } else if section != MenuSection::Position {
@@ -2207,6 +2216,7 @@ impl Render for PopoverView {
                         m_key.update(cx, |s, cx| {
                             if let PopoverMode::RenkuMenu { section, .. } = s.popover
                                 && s.menu_search.is_empty()
+                                && s.menu_keyboard_active
                                 && section != MenuSection::Position
                                 && let Some((name, _, true)) = s.resolve_selected_menu_row(section)
                             {
@@ -2225,12 +2235,23 @@ impl Render for PopoverView {
                                 if pane.total_entries == 0 {
                                     return;
                                 }
+                                let was_active = s.menu_has_active_selection();
                                 s.menu_keyboard_active = true;
-                                let cur = s.menu_selected_idx.min(pane.total_entries - 1);
-                                let next = if move_down {
-                                    (cur + 1).min(pane.total_entries - 1)
+                                let next = if !was_active {
+                                    if move_down {
+                                        pane.scroll_offset.min(pane.total_entries - 1)
+                                    } else {
+                                        (pane.scroll_offset + pane.rows.len())
+                                            .saturating_sub(1)
+                                            .min(pane.total_entries - 1)
+                                    }
                                 } else {
-                                    cur.saturating_sub(1)
+                                    let cur = s.menu_selected_idx.min(pane.total_entries - 1);
+                                    if move_down {
+                                        (cur + 1).min(pane.total_entries - 1)
+                                    } else {
+                                        cur.saturating_sub(1)
+                                    }
                                 };
                                 s.menu_selected_idx = next;
                                 let scroll = s.menu_nav.scroll_offset();
@@ -2249,6 +2270,7 @@ impl Render for PopoverView {
                         m_key.update(cx, |s, cx| {
                             if let PopoverMode::RenkuMenu { section, .. } = s.popover
                                 && section != MenuSection::Position
+                                && s.menu_has_active_selection()
                                 && let Some((name, path, is_folder)) =
                                     s.resolve_selected_menu_row(section)
                             {

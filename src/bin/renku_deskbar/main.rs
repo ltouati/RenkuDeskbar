@@ -16,6 +16,8 @@
 #![forbid(unsafe_code)]
 
 mod bar_view;
+#[cfg(test)]
+mod interaction_tests;
 mod model;
 mod popover_view;
 mod types;

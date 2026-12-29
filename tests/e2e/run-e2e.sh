@@ -128,9 +128,77 @@ case_preferences_both_tabs_and_dark() {
   stop_pid "$PID"
 }
 
+case_renku_menu_recent_prefs_and_folder_slide() {
+  /boot/system/apps/Deskbar --preview --position bottom --open-menu=recent \
+    < /dev/null > /tmp/db_menu_recent.log 2>&1 &
+  PID=$!
+  sleep 1.5
+  e2e_screenshot deskbar_menu_recent
+  kill -0 "$PID"
+  stop_pid "$PID"
+
+  /boot/system/apps/Deskbar --preview --position bottom --open-menu=preferences \
+    < /dev/null > /tmp/db_menu_prefs.log 2>&1 &
+  PID=$!
+  sleep 1.5
+  e2e_screenshot deskbar_menu_preferences
+  kill -0 "$PID"
+  stop_pid "$PID"
+
+  FOLDER_NAME="Demos"
+  for candidate in /boot/system/data/deskbar/menu/Applications/*; do
+    if [ -d "$candidate" ]; then
+      FOLDER_NAME="$(basename "$candidate")"
+      break
+    fi
+  done
+
+  /boot/system/apps/Deskbar --preview --position bottom \
+    --open-menu="folder:${FOLDER_NAME}" --menu-slide-progress 0.5 \
+    < /dev/null > /tmp/db_menu_folder.log 2>&1 &
+  PID=$!
+  sleep 1.5
+  e2e_screenshot deskbar_menu_folder_slide
+  kill -0 "$PID"
+  stop_pid "$PID"
+}
+
+case_prefs_live_reload_and_bdeskbar_ipc() {
+  [ -f "$CFG_FILE" ] && cp "$CFG_FILE" /tmp/db_ipc_settings.bak || true
+
+  cat > "$CFG_FILE" <<'EOF'
+{"position":"bottom","density":"standard","auto_hide":true,"auto_raise":true,"always_on_top":false,"expanded":false,"show_date":true,"show_seconds":false}
+EOF
+  /boot/system/apps/Deskbar --preview < /dev/null > /tmp/db_autohide_ipc.log 2>&1 &
+  PID=$!
+  sleep 1.5
+  kill -0 "$PID"
+  e2e_screenshot deskbar_autohide_launch
+
+  cat > "$CFG_FILE" <<'EOF'
+{"position":"top","density":"compact","auto_hide":false,"auto_raise":false,"always_on_top":true,"expanded":false,"show_date":true,"show_seconds":true}
+EOF
+  if command -v hey >/dev/null 2>&1; then
+    hey application/x-vnd.RenkuOS-Deskbar Rcfg > /tmp/db_hey_reload.log 2>&1 || true
+    sleep 1.2
+  else
+    sleep 1.0
+  fi
+  kill -0 "$PID"
+  e2e_screenshot deskbar_live_reload_top
+  stop_pid "$PID"
+
+  timeout 30 /boot/system/preferences/RenkuDeskbar --headless-frames 5 --appearance light --locale en
+  grep -q '"expanded":false' "$CFG_FILE"
+
+  [ -f /tmp/db_ipc_settings.bak ] && mv /tmp/db_ipc_settings.bak "$CFG_FILE" || rm -f "$CFG_FILE"
+}
+
 e2e_run "Binaries & RenkuDeskbarPrefs --headless-frames 5" case_binaries_and_prefs_headless
 e2e_run "All 6 Deskbar screen positions + dark/light appearance" case_all_six_positions_and_dark_mode
 e2e_run "settings.json density (compact/large) & clock seconds round-trip" case_settings_json_density_and_clock
 e2e_run "Live window roll-over preview & Applications/Position popovers" case_live_window_preview_and_menus
 e2e_run "Single-instance guard in --preview mode" case_single_instance_preview_guard
 e2e_run "Preferences preflet Layout (Dark FR) & Startup (Light EN) tabs" case_preferences_both_tabs_and_dark
+e2e_run "RenkuMenu Recent, Preferences & folder slide animation" case_renku_menu_recent_prefs_and_folder_slide
+e2e_run "Auto-hide launch cleanliness, settings.json live reload & BDeskbar IPC" case_prefs_live_reload_and_bdeskbar_ipc

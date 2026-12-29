@@ -9,15 +9,15 @@
 
 use crate::model::DeskbarModel;
 use crate::types::{
-    AppDropTarget, ContextMenuTarget, DRAG_THRESHOLD_PX, HAIKU_GOLD_HEX, PinDragState, PopoverMode,
-    RENKU_BLUE_HEX, ShellApp, render_app_fallback_badge, rgb_alpha,
+    AppDropTarget, ContextMenuTarget, HAIKU_GOLD_HEX, PinDragState, PopoverMode, RENKU_BLUE_HEX,
+    ShellApp, render_app_fallback_badge, rgb_alpha,
 };
 use gpui::prelude::FluentBuilder;
 use gpui::{
     Context, ElementId, Entity, FocusHandle, FontWeight, ImageSource, InteractiveElement,
-    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Render, RenderImage,
-    ScrollDelta, ScrollEvent, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
-    div, img, px, rgb, rgba,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Render,
+    RenderImage, ScrollDelta, ScrollEvent, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, Window, div, img, px, rgb, rgba,
 };
 use renku_deskbar::deskbar_anim::{
     DESKBAR_HIGHLIGHT_MS, apply_bounce_offset, launch_bounce_timeline, transparent_matching,
@@ -83,6 +83,11 @@ impl DeskbarView {
             focus_handle,
             _sub,
         }
+    }
+
+    #[cfg(test)]
+    pub fn focus_handle_for_test(&self) -> FocusHandle {
+        self.focus_handle.clone()
     }
 
     fn render_horizontal(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -260,55 +265,38 @@ impl DeskbarView {
                 let m = m_root.clone();
                 move |ev: &MouseMoveEvent, _, cx| {
                     m.update(cx, |st, cx| {
-                        let Some(drag) = st.pin_drag.as_mut() else {
-                            return;
-                        };
-                        let mx: f32 = ev.position.x.into();
-                        let my: f32 = ev.position.y.into();
-                        if !drag.active
-                            && ((mx - drag.start_x).hypot(my - drag.start_y) >= DRAG_THRESHOLD_PX)
-                        {
-                            drag.active = true;
-                            if st.is_popover_open() {
-                                let _ = st.hover_ctrl.dismiss();
-                                st.hide_popover(cx);
-                            }
-                            cx.notify();
-                        }
+                        st.update_pin_drag_move(
+                            ev.position.x.into(),
+                            ev.position.y.into(),
+                            None,
+                            cx,
+                        );
                     });
                 }
             })
             .on_mouse_up(MouseButton::Left, {
                 let m = m_root.clone();
                 move |_, _, cx| {
-                    m.update(cx, |st, cx| {
-                        let Some(drag) = st.pin_drag.take() else {
-                            return;
-                        };
-                        if drag.active {
-                            if let Some(current_from) =
-                                st.pinned_store.index_of(&drag.signature, &drag.path)
-                                && current_from != drag.over_idx
-                                && st.pinned_store.move_index(current_from, drag.over_idx)
-                            {
-                                st.commit_pin_mutation(false, cx);
-                            } else {
-                                cx.notify();
+                    m.update(cx, |st, cx| st.finish_pin_drag(true, cx));
+                }
+            })
+            .on_mouse_up_out(MouseButton::Left, {
+                let m = m_root.clone();
+                move |_, _, cx| {
+                    m.update(cx, |st, cx| st.finish_pin_drag(false, cx));
+                }
+            })
+            .on_key_down({
+                let m = m_root.clone();
+                move |ev: &KeyDownEvent, _, cx| {
+                    if ev.keystroke.key.eq_ignore_ascii_case("escape") {
+                        m.update(cx, |st, cx| {
+                            if st.is_popover_open() {
+                                let _ = st.hover_ctrl.dismiss();
+                                st.hide_popover(cx);
                             }
-                        } else {
-                            st.handle_app_click(
-                                PreviewAnchor {
-                                    signature: drag.signature,
-                                    path: drag.path,
-                                    app_name: drag.display_name,
-                                    is_pinned: true,
-                                    team_ids: drag.team_ids,
-                                    anchor_local: drag.anchor_local,
-                                },
-                                cx,
-                            );
-                        }
-                    });
+                        });
+                    }
                 }
             })
             .on_mouse_down(MouseButton::Left, {
@@ -617,6 +605,19 @@ impl DeskbarView {
                                     &slot_for_hover.app.path,
                                 );
                             }
+                        });
+                    }
+                })
+                .on_mouse_move({
+                    let m = self.model.clone();
+                    move |ev: &MouseMoveEvent, _, cx| {
+                        m.update(cx, |st, cx| {
+                            st.update_pin_drag_move(
+                                ev.position.x.into(),
+                                ev.position.y.into(),
+                                Some(idx),
+                                cx,
+                            );
                         });
                     }
                 })
@@ -1097,6 +1098,7 @@ impl DeskbarView {
             vert_scroll,
             pinned_items,
             running_items,
+            drag_state,
         ) = self.model.update(cx, |st, _| {
             let p = st.palette();
             let mm = st.menu_metrics();
@@ -1151,6 +1153,7 @@ impl DeskbarView {
             } else {
                 Vec::new()
             };
+            let drag_state = st.pin_drag.clone();
             (
                 p,
                 mm,
@@ -1169,6 +1172,7 @@ impl DeskbarView {
                 vert_scroll,
                 pinned_items,
                 running_items,
+                drag_state,
             )
         });
 
@@ -1486,6 +1490,9 @@ impl DeskbarView {
                 signature: slot.app.signature.clone(),
             });
 
+            let is_drag_target = drag_state
+                .as_ref()
+                .is_some_and(|d| d.active && d.over_idx == idx);
             let slot_click = slot.clone();
             let slot_mclick = slot.clone();
             let slot_rclick = slot.clone();
@@ -1499,6 +1506,9 @@ impl DeskbarView {
                 .h(px(v_tile_h))
                 .rounded(px(7.0))
                 .bg(rgba(tile_bg))
+                .when(is_drag_target, |d| {
+                    d.border_1().border_color(rgb(HAIKU_GOLD_HEX))
+                })
                 .hover(|s| s.bg(rgba(p.btn_hover_rgba)))
                 .flex()
                 .items_center()
@@ -1508,6 +1518,14 @@ impl DeskbarView {
                     move |hovering: &bool, window, cx| {
                         let mp = window.mouse_position();
                         m.update(cx, |st, cx| {
+                            if let Some(drag) = st.pin_drag.as_mut()
+                                && drag.active
+                                && *hovering
+                            {
+                                drag.over_idx = idx;
+                                cx.notify();
+                                return;
+                            }
                             if *hovering && st.settings.show_window_previews {
                                 let resolved_anchor = reconcile_anchor_with_pointer(
                                     anchor_rect,
@@ -1544,27 +1562,46 @@ impl DeskbarView {
                         });
                     }
                 })
+                .on_mouse_move({
+                    let m = self.model.clone();
+                    move |ev: &MouseMoveEvent, _, cx| {
+                        m.update(cx, |st, cx| {
+                            st.update_pin_drag_move(
+                                ev.position.x.into(),
+                                ev.position.y.into(),
+                                Some(idx),
+                                cx,
+                            );
+                        });
+                    }
+                })
                 .on_mouse_down(MouseButton::Left, {
                     let m = self.model.clone();
                     move |ev: &MouseDownEvent, _, cx| {
                         cx.stop_propagation();
-                        let resolved = reconcile_anchor_with_pointer(
-                            anchor_rect,
-                            f32::from(ev.position.x),
-                            f32::from(ev.position.y),
-                        );
+                        let sx: f32 = ev.position.x.into();
+                        let sy: f32 = ev.position.y.into();
+                        let resolved = reconcile_anchor_with_pointer(anchor_rect, sx, sy);
                         m.update(cx, |st, cx| {
-                            st.handle_app_click(
-                                PreviewAnchor {
-                                    signature: slot_click.app.signature.clone(),
-                                    path: slot_click.app.path.clone(),
-                                    app_name: slot_click.app.display_name.clone(),
-                                    is_pinned: true,
-                                    team_ids: slot_click.team_ids.clone(),
-                                    anchor_local: resolved,
-                                },
-                                cx,
+                            let same_preview = st.is_same_preview_app(
+                                &slot_click.app.signature,
+                                &slot_click.app.path,
                             );
+                            if st.is_popover_open() && !same_preview {
+                                let _ = st.hover_ctrl.dismiss();
+                                st.hide_popover(cx);
+                            }
+                            st.pin_drag = Some(PinDragState {
+                                start_x: sx,
+                                start_y: sy,
+                                active: false,
+                                over_idx: idx,
+                                path: slot_click.app.path.clone(),
+                                signature: slot_click.app.signature.clone(),
+                                display_name: slot_click.app.display_name.clone(),
+                                team_ids: slot_click.team_ids.clone(),
+                                anchor_local: resolved,
+                            });
                         });
                     }
                 })
@@ -1939,6 +1976,44 @@ impl DeskbarView {
             })
             .flex()
             .flex_col()
+            .on_mouse_move({
+                let m = self.model.clone();
+                move |ev: &MouseMoveEvent, _, cx| {
+                    m.update(cx, |st, cx| {
+                        st.update_pin_drag_move(
+                            ev.position.x.into(),
+                            ev.position.y.into(),
+                            None,
+                            cx,
+                        );
+                    });
+                }
+            })
+            .on_mouse_up(MouseButton::Left, {
+                let m = self.model.clone();
+                move |_, _, cx| {
+                    m.update(cx, |st, cx| st.finish_pin_drag(true, cx));
+                }
+            })
+            .on_mouse_up_out(MouseButton::Left, {
+                let m = self.model.clone();
+                move |_, _, cx| {
+                    m.update(cx, |st, cx| st.finish_pin_drag(false, cx));
+                }
+            })
+            .on_key_down({
+                let m = self.model.clone();
+                move |ev: &KeyDownEvent, _, cx| {
+                    if ev.keystroke.key.eq_ignore_ascii_case("escape") {
+                        m.update(cx, |st, cx| {
+                            if st.is_popover_open() {
+                                let _ = st.hover_ctrl.dismiss();
+                                st.hide_popover(cx);
+                            }
+                        });
+                    }
+                }
+            })
             .on_mouse_down(MouseButton::Left, {
                 let m = self.model.clone();
                 move |_, _, cx| {

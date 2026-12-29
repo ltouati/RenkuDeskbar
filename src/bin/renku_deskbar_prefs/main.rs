@@ -277,6 +277,33 @@ impl DeskbarPrefsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::new_with_paths(
+            catalog,
+            theme,
+            force_appearance,
+            initial_tab,
+            animate_ui,
+            DeskbarSettings::default_path(),
+            PinnedStore::default_path(),
+            default_launch_override_path(),
+            window,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_paths(
+        catalog: Catalog,
+        theme: HaikuTheme,
+        force_appearance: Option<bool>,
+        initial_tab: usize,
+        animate_ui: bool,
+        settings_path: PathBuf,
+        pinned_path: PathBuf,
+        launch_override_path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         cx.observe_window_appearance(window, |this, _win, cx| {
             if this.force_appearance.is_none() {
                 this.theme = HaikuTheme::from_system();
@@ -285,9 +312,6 @@ impl DeskbarPrefsView {
         })
         .detach();
 
-        let settings_path = DeskbarSettings::default_path();
-        let pinned_path = PinnedStore::default_path();
-        let launch_override_path = default_launch_override_path();
         let settings = DeskbarSettings::load(&settings_path);
         let pinned_count = PinnedStore::load_or_default(&pinned_path).apps().len();
         let boot_enabled = is_boot_autostart_enabled(&launch_override_path);
@@ -1293,5 +1317,313 @@ mod tests {
                 "prefs window height {win_h} < required {needed} at font={font_size}"
             );
         }
+    }
+
+    #[test]
+    fn prefs_headless_interactions_persist_settings_pins_autostart_and_esc_quits() {
+        use gpui::{Keystroke, Modifiers, MouseDownEvent, PlatformInput, Point};
+        use renku_deskbar::pinned::PinnedApp;
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let dir = std::env::temp_dir().join(format!(
+            "renku_deskbar_prefs_headless_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let settings_path = dir.join("settings.json");
+        let pinned_path = dir.join("pinned.json");
+        let launch_override_path = dir.join("launch_override");
+
+        DeskbarSettings::default().save(&settings_path).unwrap();
+        let mut custom_pins = PinnedStore::default();
+        custom_pins.pin(PinnedApp {
+            signature: "application/x-vnd.Haiku-Terminal".into(),
+            path: "/boot/system/apps/Terminal".into(),
+            display_name: "Terminal".into(),
+        });
+        custom_pins.save(&pinned_path).unwrap();
+
+        let mouse_down = |x: f32, y: f32| {
+            PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Left,
+                position: Point::new(px(x), px(y)),
+                modifiers: Modifiers::default(),
+                click_count: 1,
+                first_mouse: false,
+            })
+        };
+        let key_down = |key: &str| {
+            PlatformInput::KeyDown(KeyDownEvent {
+                keystroke: Keystroke {
+                    modifiers: Modifiers::default(),
+                    key: key.to_string(),
+                    key_char: None,
+                },
+                is_held: false,
+                prefer_character_input: false,
+            })
+        };
+
+        let platform = RenkuPlatform::new_headless_software(2);
+        let theme = HaikuTheme::light();
+        let m = theme.metrics();
+        let (win_w, win_h) = compute_window_size(&m);
+        let passed = Rc::new(Cell::new(false));
+        let passed_run = passed.clone();
+        let sp = settings_path.clone();
+        let pp = pinned_path.clone();
+        let lp = launch_override_path.clone();
+
+        Application::with_platform(platform).run(move |cx| {
+            let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
+            let sp_win = sp.clone();
+            let pp_win = pp.clone();
+            let lp_win = lp.clone();
+            let open_task = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: None,
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    cx.new(|cx| {
+                        DeskbarPrefsView::new_with_paths(
+                            Catalog::for_locale("en"),
+                            theme,
+                            Some(false),
+                            0,
+                            false,
+                            sp_win,
+                            pp_win,
+                            lp_win,
+                            window,
+                            cx,
+                        )
+                    })
+                },
+            );
+
+            let passed_task = passed_run.clone();
+            cx.spawn(async move |cx| {
+                let handle = open_task.await.unwrap();
+                let any_win: gpui::AnyWindowHandle = handle.into();
+                let draw = |cx: &mut gpui::AsyncApp| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        let _ = window.draw(cx);
+                    });
+                };
+                let dispatch = |cx: &mut gpui::AsyncApp, ev: PlatformInput| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        window.dispatch_event(ev, cx);
+                    });
+                };
+
+                draw(cx);
+
+                let pos_box_h = position_group_height(&m);
+                let dens_box_h = density_group_height(&m);
+                let tab_bar_h = (m.plain_font + 14.0).ceil();
+                let content_top = m.window_spacing + tab_bar_h + m.window_spacing;
+
+                // 1. Click Position cards: Top (row 0, col 1) and RightTop (row 0, col 2)
+                let pos_row0_y = content_top + 12.0 + m.plain_font * 1.4 + 10.0 + position_card_height(&m) * 0.5;
+                dispatch(cx, mouse_down(win_w * 0.5, pos_row0_y));
+                let _ = handle.update(cx, |v, _, _| {
+                    assert_eq!(v.settings.position, DeskbarPosition::Top);
+                    assert_eq!(DeskbarSettings::load(&sp).position, DeskbarPosition::Top);
+                    let fb = v.status_feedback.as_ref().expect("feedback banner shown");
+                    assert!(!fb.is_error);
+                    assert_eq!(fb.message, "Settings saved.");
+                });
+                draw(cx);
+
+                dispatch(cx, mouse_down(win_w * 0.80, pos_row0_y));
+                let _ = handle.update(cx, |v, _, _| {
+                    assert_eq!(v.settings.position, DeskbarPosition::RightTop);
+                    assert_eq!(DeskbarSettings::load(&sp).position, DeskbarPosition::RightTop);
+                });
+                draw(cx);
+
+                // 2. Click Density cards: Compact (col 0) and Large (col 2)
+                let dens_top = content_top + pos_box_h + 10.0;
+                let dens_y = dens_top + 12.0 + m.plain_font * 1.4 + 10.0 + density_card_height(&m) * 0.5;
+                dispatch(cx, mouse_down(win_w * 0.20, dens_y));
+                let _ = handle.update(cx, |v, _, _| {
+                    assert_eq!(v.settings.density, DeskbarDensity::Compact);
+                    assert_eq!(DeskbarSettings::load(&sp).density, DeskbarDensity::Compact);
+                });
+                draw(cx);
+
+                dispatch(cx, mouse_down(win_w * 0.80, dens_y));
+                let _ = handle.update(cx, |v, _, _| {
+                    assert_eq!(v.settings.density, DeskbarDensity::Large);
+                    assert_eq!(DeskbarSettings::load(&sp).density, DeskbarDensity::Large);
+                });
+                draw(cx);
+
+                // 3. Behavior checkboxes: scan vertically from behavior box header through all 5 checkboxes
+                let beh_top = dens_top + dens_box_h + 10.0;
+                let mut clicked_aot = false;
+                let mut clicked_ah = false;
+                let mut clicked_ar = false;
+                let mut clicked_prev = false;
+                let mut clicked_exp = false;
+                let initial_settings = handle.update(cx, |v, _, _| v.settings.clone()).unwrap();
+                let mut y = beh_top + 38.0;
+                while y < beh_top + 225.0 {
+                    let before = handle.update(cx, |v, _, _| v.settings.clone()).unwrap();
+                    dispatch(cx, mouse_down(80.0, y));
+                    let after = handle.update(cx, |v, _, _| v.settings.clone()).unwrap();
+                    if after.always_on_top != before.always_on_top {
+                        clicked_aot = true;
+                        y += 26.0;
+                    } else if after.auto_hide != before.auto_hide {
+                        clicked_ah = true;
+                        y += 26.0;
+                    } else if after.auto_raise != before.auto_raise {
+                        clicked_ar = true;
+                        y += 40.0;
+                    } else if after.show_window_previews != before.show_window_previews {
+                        clicked_prev = true;
+                        y += 26.0;
+                    } else if after.expanded != before.expanded {
+                        clicked_exp = true;
+                        break;
+                    } else {
+                        y += 8.0;
+                    }
+                    draw(cx);
+                }
+                assert!(clicked_aot, "Always on top checkbox must toggle on click");
+                assert!(clicked_ah, "Auto-hide checkbox must toggle on click");
+                assert!(clicked_ar, "Auto-raise checkbox must toggle on click");
+                assert!(clicked_prev, "Window previews checkbox must toggle on click");
+                assert!(clicked_exp, "Expand vertical rail checkbox must toggle on click");
+                let persisted = DeskbarSettings::load(&sp);
+                assert_ne!(persisted.always_on_top, initial_settings.always_on_top);
+                assert_ne!(persisted.auto_hide, initial_settings.auto_hide);
+                assert_ne!(persisted.auto_raise, initial_settings.auto_raise);
+                assert_ne!(persisted.show_window_previews, initial_settings.show_window_previews);
+                assert_ne!(persisted.expanded, initial_settings.expanded);
+
+                // 4. Click "Reset Pinned Apps" and "Restore Defaults" buttons at bottom of Behavior box
+                let expected_default_pins = PinnedStore::default_renku_pins().apps().len();
+                let mut reset_pins_ok = false;
+                let mut restore_defaults_ok = false;
+                let mut btn_y = y + 36.0;
+                while btn_y < win_h - 40.0 {
+                    if !reset_pins_ok {
+                        dispatch(cx, mouse_down(185.0, btn_y));
+                        draw(cx);
+                        let _ = handle.update(cx, |v, _, _| {
+                            if v.pinned_count == expected_default_pins
+                                && v.status_feedback
+                                    .as_ref()
+                                    .is_some_and(|f| !f.is_error && f.message == "Pinned apps restored to defaults.")
+                            {
+                                reset_pins_ok = true;
+                            }
+                        });
+                    }
+                    if reset_pins_ok && !restore_defaults_ok {
+                        dispatch(cx, mouse_down(win_w - 85.0, btn_y));
+                        draw(cx);
+                        let _ = handle.update(cx, |v, _, _| {
+                            if v.settings == DeskbarSettings::default()
+                                && v.status_feedback
+                                    .as_ref()
+                                    .is_some_and(|f| !f.is_error && f.message == "Defaults restored.")
+                            {
+                                restore_defaults_ok = true;
+                            }
+                        });
+                        if restore_defaults_ok {
+                            break;
+                        }
+                    }
+                    btn_y += 10.0;
+                }
+                assert!(reset_pins_ok, "Reset Pinned Apps button must restore defaults and show feedback");
+                assert_eq!(PinnedStore::load_or_default(&pp).apps().len(), expected_default_pins);
+                assert!(restore_defaults_ok, "Restore Defaults button must restore DeskbarSettings::default()");
+                assert_eq!(DeskbarSettings::load(&sp), DeskbarSettings::default());
+
+                // 5. Switch to Tab 1 ("Clock & Startup")
+                let tab_y = m.window_spacing + tab_bar_h * 0.5;
+                dispatch(cx, mouse_down(180.0, tab_y));
+                let _ = handle.update(cx, |v, _, _| {
+                    assert_eq!(v.tabs.selected, 1, "clicking Clock & Startup tab must select tab 1");
+                });
+                draw(cx);
+
+                // 6. Toggle Clock checkboxes ("Show date in clock" and "Show seconds")
+                let mut toggled_date = false;
+                let mut toggled_secs = false;
+                let mut cy = content_top + 36.0;
+                while cy < content_top + clock_group_height(&m) {
+                    let before = handle.update(cx, |v, _, _| v.settings.clone()).unwrap();
+                    dispatch(cx, mouse_down(80.0, cy));
+                    let after = handle.update(cx, |v, _, _| v.settings.clone()).unwrap();
+                    if after.show_date != before.show_date {
+                        toggled_date = true;
+                        cy += 26.0;
+                    } else if after.show_seconds != before.show_seconds {
+                        toggled_secs = true;
+                        break;
+                    } else {
+                        cy += 8.0;
+                    }
+                    draw(cx);
+                }
+                assert!(toggled_date, "Show date in clock checkbox must toggle & persist");
+                assert!(toggled_secs, "Show seconds checkbox must toggle & persist");
+                let disk_clock = DeskbarSettings::load(&sp);
+                assert!(!disk_clock.show_date);
+                assert!(disk_clock.show_seconds);
+
+                // 7. Toggle Boot autostart checkbox on then off
+                let startup_top = content_top + clock_group_height(&m) + 12.0;
+                let mut boot_y = startup_top + 36.0;
+                let mut boot_toggled_on = false;
+                while boot_y < startup_top + 96.0 {
+                    dispatch(cx, mouse_down(80.0, boot_y));
+                    draw(cx);
+                    let enabled = handle.update(cx, |v, _, _| v.boot_enabled).unwrap();
+                    if enabled {
+                        boot_toggled_on = true;
+                        break;
+                    }
+                    boot_y += 8.0;
+                }
+                assert!(boot_toggled_on, "Boot autostart checkbox must enable launch_override");
+                assert!(is_boot_autostart_enabled(&lp));
+                let _ = handle.update(cx, |v, _, _| {
+                    let fb = v.status_feedback.as_ref().expect("boot enabled feedback");
+                    assert!(!fb.is_error);
+                    assert_eq!(fb.message, "RenkuDeskbar enabled at boot.");
+                });
+
+                dispatch(cx, mouse_down(80.0, boot_y));
+                draw(cx);
+                let _ = handle.update(cx, |v, _, _| {
+                    assert!(!v.boot_enabled);
+                    let fb = v.status_feedback.as_ref().expect("boot disabled feedback");
+                    assert!(!fb.is_error);
+                    assert_eq!(fb.message, "Classic Deskbar restored for next boot.");
+                });
+                assert!(!is_boot_autostart_enabled(&lp));
+
+                // 8. Escape key quits RenkuDeskbarPrefs cleanly
+                passed_task.set(true);
+                dispatch(cx, key_down("escape"));
+            })
+            .detach();
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(passed.get(), "RenkuDeskbarPrefs headless interaction test did not complete");
     }
 }

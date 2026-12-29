@@ -343,6 +343,106 @@ impl DeskbarModel {
         !matches!(self.popover, PopoverMode::Hidden)
     }
 
+    /// Returns whether the currently open popover should activate native OS
+    /// keyboard focus so `Escape` and keyboard navigation reach Window 1.
+    /// Passive hover tooltips and unclicked hover previews avoid stealing OS
+    /// focus from the user's active application.
+    pub fn popover_wants_os_focus(&self) -> bool {
+        matches!(
+            self.popover,
+            PopoverMode::RenkuMenu { .. }
+                | PopoverMode::AppContext(_)
+                | PopoverMode::ClockContext
+                | PopoverMode::OverflowApps { .. }
+        ) || (matches!(self.popover, PopoverMode::WindowPreview(_)) && self.manual_preview_lock)
+    }
+
+    pub fn menu_has_active_selection(&self) -> bool {
+        self.menu_keyboard_active || !self.menu_search.trim().is_empty()
+    }
+
+    pub fn update_pin_drag_move(
+        &mut self,
+        mx: f32,
+        my: f32,
+        hovered_idx: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(drag) = self.pin_drag.as_mut() else {
+            return;
+        };
+        let mut changed = false;
+        if !drag.active
+            && (mx - drag.start_x).hypot(my - drag.start_y) >= crate::types::DRAG_THRESHOLD_PX
+        {
+            drag.active = true;
+            changed = true;
+            if self.is_popover_open() {
+                let _ = self.hover_ctrl.dismiss();
+                self.hide_popover(cx);
+            }
+        }
+        if let Some(idx) = hovered_idx
+            && let Some(drag) = self.pin_drag.as_mut()
+            && drag.active
+            && drag.over_idx != idx
+        {
+            drag.over_idx = idx;
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    pub fn finish_pin_drag(&mut self, inside_bar: bool, cx: &mut Context<Self>) {
+        let Some(drag) = self.pin_drag.take() else {
+            return;
+        };
+        if drag.active {
+            if let Some(current_from) = self.pinned_store.index_of(&drag.signature, &drag.path)
+                && current_from != drag.over_idx
+                && self.pinned_store.move_index(current_from, drag.over_idx)
+            {
+                self.commit_pin_mutation(false, cx);
+            } else {
+                cx.notify();
+            }
+        } else if inside_bar {
+            self.handle_app_click(
+                PreviewAnchor {
+                    signature: drag.signature,
+                    path: drag.path,
+                    app_name: drag.display_name,
+                    is_pinned: true,
+                    team_ids: drag.team_ids,
+                    anchor_local: drag.anchor_local,
+                },
+                cx,
+            );
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// Clears a stuck `pin_drag` when the OS pointer reports no buttons held,
+    /// guaranteeing Auto-Hide can never remain permanently blocked.
+    pub fn reconcile_pin_drag_with_mouse_buttons(
+        &mut self,
+        screen_mouse: Option<(f32, f32, u32)>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.pin_drag.is_some()
+            && let Some((_, _, buttons)) = screen_mouse
+            && buttons == 0
+        {
+            self.pin_drag = None;
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
     pub fn active_preview_anchor_screen(&self) -> Option<ScreenRect> {
         let local = match &self.popover {
             PopoverMode::WindowPreview(c) => Some(c.anchor.anchor_local),
@@ -755,7 +855,7 @@ impl DeskbarModel {
             pop_rect.h.round() as u32,
         );
         self.platform.set_window_visible(pop_handle, true);
-        let want_focusable = matches!(self.popover, PopoverMode::RenkuMenu { .. });
+        let want_focusable = self.popover_wants_os_focus();
         if (want_focusable != self.popover_focusable || want_focusable)
             && bridge::set_popover_focusable(want_focusable)
         {
@@ -1422,12 +1522,13 @@ impl DeskbarModel {
         let pointer_active = self.is_popover_open() || self.hover_ctrl.is_busy();
         let edge_active =
             self.settings.auto_hide || (!self.settings.always_on_top && self.settings.auto_raise);
-        let screen_mouse = if pointer_active || edge_active {
+        let screen_mouse = if pointer_active || edge_active || self.pin_drag.is_some() {
             self.bar_handle
                 .and_then(|h| self.platform.query_mouse_screen(h))
         } else {
             None
         };
+        self.reconcile_pin_drag_with_mouse_buttons(screen_mouse, cx);
 
         if pointer_active {
             if let Some((mx, my, buttons)) = screen_mouse {

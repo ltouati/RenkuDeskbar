@@ -106,7 +106,9 @@ impl MenuMetrics {
 
     /// Two-column position card width inside the Position tab.
     pub fn pos_card_width(&self, menu_w: f32) -> f32 {
-        ((menu_w - 20.0 - 6.0) * 0.5).floor().max(120.0)
+        // Account for 10px horizontal padding + 1px border on each side (22px total)
+        // plus the 6px inter-column gap so 2 cards fit cleanly without wrapping.
+        ((menu_w - 22.0 - 6.0) * 0.5).floor().max(120.0)
     }
 
     /// Popover dimensions for the clock right-click context menu.
