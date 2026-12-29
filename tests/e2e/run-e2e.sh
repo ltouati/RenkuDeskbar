@@ -29,7 +29,8 @@ case_all_six_positions_and_dark_mode() {
     case "$pos" in
       bottom|top|right-top|left-bottom) e2e_screenshot "deskbar_${pos}_${APPEAR}" ;;
     esac
-    kill -TERM "$PID" 2>/dev/null || true
+    hey application/x-vnd.RenkuOS-Deskbar quit >/dev/null 2>&1 || true
+    kill -9 "$PID" 2>/dev/null || true
     wait "$PID" 2>/dev/null || true
   done
 }
@@ -45,7 +46,8 @@ EOF
   sleep 2
   e2e_screenshot deskbar_compact_top
   kill -0 "$PID"
-  kill -TERM "$PID" 2>/dev/null || true
+  hey application/x-vnd.RenkuOS-Deskbar quit >/dev/null 2>&1 || true
+  kill -9 "$PID" 2>/dev/null || true
   wait "$PID" 2>/dev/null || true
 
   cat > "$CFG_FILE" <<'EOF'
@@ -57,7 +59,8 @@ EOF
   sleep 2
   e2e_screenshot deskbar_large_right
   kill -0 "$PID"
-  kill -TERM "$PID" 2>/dev/null || true
+  hey application/x-vnd.RenkuOS-Deskbar quit >/dev/null 2>&1 || true
+  kill -9 "$PID" 2>/dev/null || true
   wait "$PID" 2>/dev/null || true
 
   [ -f /tmp/db_settings.bak ] && mv /tmp/db_settings.bak "$CFG_FILE" || rm -f "$CFG_FILE"
@@ -75,7 +78,8 @@ case_live_window_preview_and_menus() {
   sleep 2.5
   e2e_screenshot deskbar_live_preview
   kill -0 "$PID"
-  kill -TERM "$PID" 2>/dev/null || true
+  hey application/x-vnd.RenkuOS-Deskbar quit >/dev/null 2>&1 || true
+  kill -9 "$PID" 2>/dev/null || true
   wait "$PID" 2>/dev/null || true
 
   /boot/system/apps/Deskbar --preview --position bottom --open-menu=applications \
@@ -85,7 +89,8 @@ case_live_window_preview_and_menus() {
   sleep 2
   e2e_screenshot deskbar_menu_apps
   kill -0 "$PID"
-  kill -TERM "$PID" 2>/dev/null || true
+  hey application/x-vnd.RenkuOS-Deskbar quit >/dev/null 2>&1 || true
+  kill -9 "$PID" 2>/dev/null || true
   wait "$PID" 2>/dev/null || true
 
   /boot/system/apps/Deskbar --preview --position bottom --open-menu=position --locale fr \
@@ -95,7 +100,8 @@ case_live_window_preview_and_menus() {
   sleep 2
   e2e_screenshot deskbar_menu_position_fr
   kill -0 "$PID"
-  kill -TERM "$PID" 2>/dev/null || true
+  hey application/x-vnd.RenkuOS-Deskbar quit >/dev/null 2>&1 || true
+  kill -9 "$PID" 2>/dev/null || true
   wait "$PID" 2>/dev/null || true
 
   kill -TERM "$TERM_PID" 2>/dev/null || true
@@ -110,7 +116,7 @@ case_single_instance_preview_guard() {
   SI_OUT="$(/boot/system/apps/Deskbar --preview --position bottom 2>&1 || true)"
   echo "$SI_OUT"
   kill -0 "$P1"
-  kill -TERM "$P1" 2>/dev/null || true
+  kill -9 "$P1" 2>/dev/null || true
   wait "$P1" 2>/dev/null || true
 }
 
