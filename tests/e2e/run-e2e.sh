@@ -13,7 +13,7 @@ mkdir -p "$CFG_DIR"
 case_binaries_and_prefs_headless() {
   test -x /boot/system/apps/Deskbar
   test -x /boot/system/preferences/RenkuDeskbar
-  /boot/system/preferences/RenkuDeskbar --headless-frames 5
+  /boot/system/preferences/RenkuDeskbar --headless-frames 5 --appearance light --locale en
 }
 
 case_all_six_positions_and_dark_mode() {
@@ -113,8 +113,9 @@ case_single_instance_preview_guard() {
   P1=$!
   sleep 2
   kill -0 "$P1"
-  SI_OUT="$(/boot/system/apps/Deskbar --preview --position bottom 2>&1 || true)"
+  SI_OUT="$(timeout 15 /boot/system/apps/Deskbar --preview --position bottom 2>&1 || true)"
   echo "$SI_OUT"
+  echo "$SI_OUT" | grep -qi "already running"
   kill -0 "$P1"
   kill -9 "$P1" 2>/dev/null || true
   wait "$P1" 2>/dev/null || true

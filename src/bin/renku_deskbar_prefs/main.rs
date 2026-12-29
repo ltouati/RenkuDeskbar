@@ -1108,7 +1108,7 @@ fn main() -> std::process::ExitCode {
     }
 
     let platform = if let Some(frames) = headless_frames {
-        RenkuPlatform::new_headless(frames)
+        RenkuPlatform::new_headless_software(frames)
     } else {
         match RenkuPlatform::new_software(PREFS_SIGNATURE) {
             Ok(p) => p,
