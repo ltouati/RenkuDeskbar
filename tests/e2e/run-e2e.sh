@@ -10,10 +10,16 @@ CFG_DIR="/boot/home/config/settings/RenkuDeskbar"
 CFG_FILE="$CFG_DIR/settings.json"
 mkdir -p "$CFG_DIR"
 
+stop_pid() {
+  local p="$1"
+  kill -9 "$p" 2>/dev/null || true
+  wait "$p" 2>/dev/null || true
+}
+
 case_binaries_and_prefs_headless() {
   test -x /boot/system/apps/Deskbar
   test -x /boot/system/preferences/RenkuDeskbar
-  /boot/system/preferences/RenkuDeskbar --headless-frames 5 --appearance light --locale en
+  timeout 30 /boot/system/preferences/RenkuDeskbar --headless-frames 5 --appearance light --locale en
 }
 
 case_all_six_positions_and_dark_mode() {
@@ -23,15 +29,12 @@ case_all_six_positions_and_dark_mode() {
     /boot/system/apps/Deskbar --preview --position "$pos" --appearance "$APPEAR" --locale fr \
       < /dev/null > "/tmp/db_${pos}.log" 2>&1 &
     PID=$!
-    e2e_wait_proc "apps/Deskbar" 15
-    sleep 1.8
+    sleep 1.5
     kill -0 "$PID"
     case "$pos" in
       bottom|top|right-top|left-bottom) e2e_screenshot "deskbar_${pos}_${APPEAR}" ;;
     esac
-    hey application/x-vnd.RenkuOS-Deskbar quit >/dev/null 2>&1 || true
-    kill -9 "$PID" 2>/dev/null || true
-    wait "$PID" 2>/dev/null || true
+    stop_pid "$PID"
   done
 }
 
@@ -42,26 +45,20 @@ case_settings_json_density_and_clock() {
 EOF
   /boot/system/apps/Deskbar --preview < /dev/null > /tmp/db_compact.log 2>&1 &
   PID=$!
-  e2e_wait_proc "apps/Deskbar" 15
-  sleep 2
+  sleep 1.5
   e2e_screenshot deskbar_compact_top
   kill -0 "$PID"
-  hey application/x-vnd.RenkuOS-Deskbar quit >/dev/null 2>&1 || true
-  kill -9 "$PID" 2>/dev/null || true
-  wait "$PID" 2>/dev/null || true
+  stop_pid "$PID"
 
   cat > "$CFG_FILE" <<'EOF'
 {"position":"right-top","density":"large","expanded":true}
 EOF
   /boot/system/apps/Deskbar --preview < /dev/null > /tmp/db_large.log 2>&1 &
   PID=$!
-  e2e_wait_proc "apps/Deskbar" 15
-  sleep 2
+  sleep 1.5
   e2e_screenshot deskbar_large_right
   kill -0 "$PID"
-  hey application/x-vnd.RenkuOS-Deskbar quit >/dev/null 2>&1 || true
-  kill -9 "$PID" 2>/dev/null || true
-  wait "$PID" 2>/dev/null || true
+  stop_pid "$PID"
 
   [ -f /tmp/db_settings.bak ] && mv /tmp/db_settings.bak "$CFG_FILE" || rm -f "$CFG_FILE"
 }
@@ -69,56 +66,46 @@ EOF
 case_live_window_preview_and_menus() {
   /boot/system/apps/Terminal < /dev/null > /dev/null 2>&1 &
   TERM_PID=$!
-  sleep 2
+  sleep 1.5
 
   /boot/system/apps/Deskbar --preview --position bottom --open-preview Terminal \
     < /dev/null > /tmp/db_prev.log 2>&1 &
   PID=$!
-  e2e_wait_proc "apps/Deskbar" 15
-  sleep 2.5
+  sleep 2
   e2e_screenshot deskbar_live_preview
   kill -0 "$PID"
-  hey application/x-vnd.RenkuOS-Deskbar quit >/dev/null 2>&1 || true
-  kill -9 "$PID" 2>/dev/null || true
-  wait "$PID" 2>/dev/null || true
+  stop_pid "$PID"
 
   /boot/system/apps/Deskbar --preview --position bottom --open-menu=applications \
     < /dev/null > /tmp/db_menu_apps.log 2>&1 &
   PID=$!
-  e2e_wait_proc "apps/Deskbar" 15
-  sleep 2
+  sleep 1.5
   e2e_screenshot deskbar_menu_apps
   kill -0 "$PID"
-  hey application/x-vnd.RenkuOS-Deskbar quit >/dev/null 2>&1 || true
-  kill -9 "$PID" 2>/dev/null || true
-  wait "$PID" 2>/dev/null || true
+  stop_pid "$PID"
 
   /boot/system/apps/Deskbar --preview --position bottom --open-menu=position --locale fr \
     < /dev/null > /tmp/db_menu_pos.log 2>&1 &
   PID=$!
-  e2e_wait_proc "apps/Deskbar" 15
-  sleep 2
+  sleep 1.5
   e2e_screenshot deskbar_menu_position_fr
   kill -0 "$PID"
-  hey application/x-vnd.RenkuOS-Deskbar quit >/dev/null 2>&1 || true
-  kill -9 "$PID" 2>/dev/null || true
-  wait "$PID" 2>/dev/null || true
+  stop_pid "$PID"
 
-  kill -TERM "$TERM_PID" 2>/dev/null || true
+  stop_pid "$TERM_PID"
   e2e_kill_app "apps/Terminal"
 }
 
 case_single_instance_preview_guard() {
   /boot/system/apps/Deskbar --preview --position bottom < /dev/null > /tmp/db_si1.log 2>&1 &
   P1=$!
-  sleep 2
+  sleep 1.5
   kill -0 "$P1"
   SI_OUT="$(timeout 15 /boot/system/apps/Deskbar --preview --position bottom 2>&1 || true)"
   echo "$SI_OUT"
   echo "$SI_OUT" | grep -qi "already running"
   kill -0 "$P1"
-  kill -9 "$P1" 2>/dev/null || true
-  wait "$P1" 2>/dev/null || true
+  stop_pid "$P1"
 }
 
 case_preferences_both_tabs_and_dark() {
@@ -126,21 +113,19 @@ case_preferences_both_tabs_and_dark() {
     < /dev/null > /tmp/db_pref0.log 2>&1 &
   PID=$!
   e2e_wait_proc "preferences/RenkuDeskbar" 15
-  sleep 2
+  sleep 1.5
   e2e_screenshot deskbar_prefs_dark_fr
   kill -0 "$PID"
-  e2e_kill_app "preferences/RenkuDeskbar"
-  wait "$PID" 2>/dev/null || true
+  stop_pid "$PID"
 
   /boot/system/preferences/RenkuDeskbar --tab startup --appearance light --locale en \
     < /dev/null > /tmp/db_pref1.log 2>&1 &
   PID=$!
   e2e_wait_proc "preferences/RenkuDeskbar" 15
-  sleep 2
+  sleep 1.5
   e2e_screenshot deskbar_prefs_startup_en
   kill -0 "$PID"
-  e2e_kill_app "preferences/RenkuDeskbar"
-  wait "$PID" 2>/dev/null || true
+  stop_pid "$PID"
 }
 
 e2e_run "Binaries & RenkuDeskbarPrefs --headless-frames 5" case_binaries_and_prefs_headless
