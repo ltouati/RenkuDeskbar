@@ -206,9 +206,17 @@ case_custom_team_icon_and_title_stti_ipc() {
   sleep 1.5
   kill -0 "$DB_PID"
 
-  # Send kMsgSetTeamIcon ('stti') with custom Linux title + 16x16 BGRA32 icon
-  /boot/system/apps/Deskbar --send-team-icon "$APP_PID" "LinuxApp" \
-    --target-sig "application/x-vnd.RenkuOS-Deskbar"
+  # Wait for Deskbar's IPC filter to finish initializing under TCG before sending 'stti'
+  stti_ok=0
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    if /boot/system/apps/Deskbar --send-team-icon "$APP_PID" "LinuxApp" \
+      --target-sig "application/x-vnd.RenkuOS-Deskbar"; then
+      stti_ok=1
+      break
+    fi
+    sleep 0.5
+  done
+  [ "$stti_ok" -eq 1 ]
   sleep 0.8
   e2e_screenshot deskbar_custom_team_icon_stti
 
