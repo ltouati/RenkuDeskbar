@@ -194,6 +194,35 @@ EOF
   [ -f /tmp/db_ipc_settings.bak ] && mv /tmp/db_ipc_settings.bak "$CFG_FILE" || rm -f "$CFG_FILE"
 }
 
+case_custom_team_icon_and_title_stti_ipc() {
+  /boot/system/apps/DeskCalc < /dev/null > /dev/null 2>&1 &
+  APP_PID=$!
+  sleep 1.5
+  kill -0 "$APP_PID"
+
+  /boot/system/apps/Deskbar --preview --position bottom --appearance light \
+    < /dev/null > /tmp/db_stti.log 2>&1 &
+  DB_PID=$!
+  sleep 1.5
+  kill -0 "$DB_PID"
+
+  # Send kMsgSetTeamIcon ('stti') with custom Linux title + 16x16 BGRA32 icon
+  /boot/system/apps/Deskbar --send-team-icon "$APP_PID" "LinuxApp" \
+    --target-sig "application/x-vnd.RenkuOS-Deskbar"
+  sleep 0.8
+  e2e_screenshot deskbar_custom_team_icon_stti
+
+  # Clear custom override cleanly and verify Deskbar stays alive
+  /boot/system/apps/Deskbar --send-team-icon "$APP_PID" --clear \
+    --target-sig "application/x-vnd.RenkuOS-Deskbar"
+  sleep 0.4
+  kill -0 "$DB_PID"
+
+  stop_pid "$DB_PID"
+  stop_pid "$APP_PID"
+  e2e_kill_app "apps/DeskCalc" 2>/dev/null || true
+}
+
 e2e_run "Binaries & RenkuDeskbarPrefs --headless-frames 5" case_binaries_and_prefs_headless
 e2e_run "All 6 Deskbar screen positions + dark/light appearance" case_all_six_positions_and_dark_mode
 e2e_run "settings.json density (compact/large) & clock seconds round-trip" case_settings_json_density_and_clock
@@ -202,3 +231,4 @@ e2e_run "Single-instance guard in --preview mode" case_single_instance_preview_g
 e2e_run "Preferences preflet Layout (Dark FR) & Startup (Light EN) tabs" case_preferences_both_tabs_and_dark
 e2e_run "RenkuMenu Recent, Preferences & folder slide animation" case_renku_menu_recent_prefs_and_folder_slide
 e2e_run "Auto-hide launch cleanliness, settings.json live reload & BDeskbar IPC" case_prefs_live_reload_and_bdeskbar_ipc
+e2e_run "Custom team icon & title via kMsgSetTeamIcon ('stti') IPC" case_custom_team_icon_and_title_stti_ipc

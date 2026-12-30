@@ -155,6 +155,7 @@ mod abi {
         pub path: [c_char; 512],
         pub name: [c_char; 128],
         pub active_window_title: [c_char; 256],
+        pub custom_icon_gen: u32,
     }
 
     impl Default for DbTeamRaw {
@@ -167,6 +168,7 @@ mod abi {
                 path: [0; 512],
                 name: [0; 128],
                 active_window_title: [0; 256],
+                custom_icon_gen: 0,
             }
         }
     }
@@ -226,12 +228,13 @@ mod abi {
     }
 
     const _: () = {
-        assert!(std::mem::size_of::<DbTeamRaw>() == 1068);
+        assert!(std::mem::size_of::<DbTeamRaw>() == 1072);
         assert!(std::mem::align_of::<DbTeamRaw>() == 4);
         assert!(std::mem::offset_of!(DbTeamRaw, signature) == 9);
         assert!(std::mem::offset_of!(DbTeamRaw, path) == 169);
         assert!(std::mem::offset_of!(DbTeamRaw, name) == 681);
         assert!(std::mem::offset_of!(DbTeamRaw, active_window_title) == 809);
+        assert!(std::mem::offset_of!(DbTeamRaw, custom_icon_gen) == 1068);
         assert!(std::mem::size_of::<DbWindowRaw>() == 280);
         assert!(std::mem::align_of::<DbWindowRaw>() == 4);
         assert!(std::mem::offset_of!(DbWindowRaw, frame_w) == 16);
@@ -263,6 +266,21 @@ mod sys {
         pub fn renku_db_stop_existing_deskbar() -> i32;
         pub fn renku_db_keep_previews(keep: u8) -> i32;
         pub fn renku_db_list_teams(out: *mut DbTeamRaw, max_count: i32) -> i32;
+        pub fn renku_db_load_team_custom_icon(
+            team_id: i32,
+            out_bgra: *mut u8,
+            out_len: u32,
+        ) -> i32;
+        pub fn renku_db_send_team_icon_ipc(
+            target_sig: *const c_char,
+            team_id: i32,
+            name: *const c_char,
+            width: i32,
+            height: i32,
+            bgra: *const u8,
+            bgra_len: u32,
+            clear_flag: u8,
+        ) -> i32;
         pub fn renku_db_list_team_windows(
             team_ids: *const i32,
             team_count: i32,
@@ -313,6 +331,11 @@ mod sys {
             sig_cap: u32,
             out_name: *mut c_char,
             name_cap: u32,
+        ) -> i32;
+        pub fn renku_db_read_icon_png_attr(
+            path: *const c_char,
+            out_buf: *mut u8,
+            out_cap: u32,
         ) -> i32;
         pub fn renku_db_load_icon_bgra(
             path: *const c_char,
@@ -487,12 +510,72 @@ pub fn list_running_teams() -> Vec<RunningTeam> {
                 window_count: r.window_count as usize,
                 is_active: r.is_active != 0,
                 active_window_title: sys::c_buf_to_string(&r.active_window_title),
+                custom_icon_gen: r.custom_icon_gen,
             })
             .collect()
     }
     #[cfg(not(target_os = "haiku"))]
     {
         Vec::new()
+    }
+}
+
+pub fn load_team_custom_icon_bgra(team_id: i32) -> Option<Vec<u8>> {
+    if team_id <= 0 {
+        return None;
+    }
+    #[cfg(target_os = "haiku")]
+    {
+        let mut buf = vec![0u8; 32 * 32 * 4];
+        // SAFETY: `buf` is a valid 32x32 BGRA32 buffer (4096 bytes).
+        let ok = unsafe {
+            sys::renku_db_load_team_custom_icon(team_id, buf.as_mut_ptr(), buf.len() as u32)
+        };
+        if ok != 0 { Some(buf) } else { None }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        None
+    }
+}
+
+pub fn send_team_icon_ipc(
+    target_sig: &str,
+    team_id: i32,
+    name: Option<&str>,
+    icon: Option<(i32, i32, &[u8])>,
+    clear: bool,
+) -> Result<(), i32> {
+    #[cfg(target_os = "haiku")]
+    {
+        let Ok(c_sig) = std::ffi::CString::new(target_sig) else {
+            return Err(-1);
+        };
+        let c_name = name.and_then(|s| std::ffi::CString::new(s).ok());
+        let name_ptr = c_name.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
+        let (w, h, ptr, len) = match icon {
+            Some((w, h, bytes)) => (w, h, bytes.as_ptr(), bytes.len() as u32),
+            None => (0, 0, std::ptr::null(), 0),
+        };
+        // SAFETY: All pointers remain valid for the synchronous FFI call.
+        let rc = unsafe {
+            sys::renku_db_send_team_icon_ipc(
+                c_sig.as_ptr(),
+                team_id,
+                name_ptr,
+                w,
+                h,
+                ptr,
+                len,
+                u8::from(clear),
+            )
+        };
+        if rc == 0 { Ok(()) } else { Err(rc) }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = (target_sig, team_id, name, icon, clear);
+        Err(-1)
     }
 }
 
@@ -1045,12 +1128,93 @@ pub fn inspect_app_path(path: &str) -> Option<(String, String)> {
     }
 }
 
+const MAX_ICON_PNG_ATTR_BYTES: usize = 65_536;
+const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+/// Decodes a bounded PNG image (e.g. from a Linux shortcut's `RSL:ICON_PNG` BFS
+/// attribute) into an aspect-preserving letterboxed `dim x dim` BGRA32 buffer.
+pub fn decode_png_icon_to_bgra(png_bytes: &[u8], dim: u32) -> Option<Vec<u8>> {
+    let d = dim.clamp(16, 128);
+    if png_bytes.len() < PNG_MAGIC.len()
+        || png_bytes.len() > MAX_ICON_PNG_ATTR_BYTES
+        || !png_bytes.starts_with(&PNG_MAGIC)
+    {
+        return None;
+    }
+    let mut reader = image::ImageReader::with_format(
+        std::io::Cursor::new(png_bytes),
+        image::ImageFormat::Png,
+    );
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(1024);
+    limits.max_image_height = Some(1024);
+    limits.max_alloc = Some(8 * 1024 * 1024);
+    reader.limits(limits);
+    let dyn_img = reader.decode().ok()?;
+    let rgba = dyn_img.to_rgba8();
+    let (sw, sh) = rgba.dimensions();
+    if sw == 0 || sh == 0 {
+        return None;
+    }
+    let (draw_w, draw_h) = if sw > sh {
+        let h = ((u64::from(sh) * u64::from(d) + u64::from(sw) / 2) / u64::from(sw))
+            .clamp(1, u64::from(d)) as u32;
+        (d, h)
+    } else if sh > sw {
+        let w = ((u64::from(sw) * u64::from(d) + u64::from(sh) / 2) / u64::from(sh))
+            .clamp(1, u64::from(d)) as u32;
+        (w, d)
+    } else {
+        (d, d)
+    };
+    let resized = if sw == draw_w && sh == draw_h {
+        rgba
+    } else {
+        image::imageops::resize(
+            &rgba,
+            draw_w,
+            draw_h,
+            image::imageops::FilterType::Triangle,
+        )
+    };
+    let off_x = (d - draw_w) / 2;
+    let off_y = (d - draw_h) / 2;
+    let mut out = vec![0u8; (d as usize) * (d as usize) * 4];
+    for y in 0..draw_h {
+        for x in 0..draw_w {
+            let p = resized.get_pixel(x, y).0;
+            let dst = (((y + off_y) * d + (x + off_x)) as usize) * 4;
+            out[dst] = p[2]; // B
+            out[dst + 1] = p[1]; // G
+            out[dst + 2] = p[0]; // R
+            out[dst + 3] = p[3]; // A
+        }
+    }
+    Some(out)
+}
+
 pub fn load_app_icon_bgra(path: &str, signature: &str, dim: u32) -> Option<Vec<u8>> {
     let d = dim.clamp(16, 128);
     #[cfg(target_os = "haiku")]
     {
         let cp = std::ffi::CString::new(path).ok()?;
         let cs = std::ffi::CString::new(signature).ok()?;
+        if !path.is_empty() {
+            let mut png_buf = vec![0u8; MAX_ICON_PNG_ATTR_BYTES];
+            // SAFETY: `cp` and `png_buf` remain valid for the synchronous FFI call.
+            let n = unsafe {
+                sys::renku_db_read_icon_png_attr(
+                    cp.as_ptr(),
+                    png_buf.as_mut_ptr(),
+                    png_buf.len() as u32,
+                )
+            };
+            if n > 0
+                && let Some(bgra) = decode_png_icon_to_bgra(&png_buf[..n as usize], d)
+            {
+                return Some(bgra);
+            }
+        }
         let byte_len = (d as usize).checked_mul(d as usize)?.checked_mul(4)?;
         let out_cap = u32::try_from(byte_len).ok()?;
         let mut out = vec![0u8; byte_len];
@@ -1443,5 +1607,35 @@ mod tests {
         assert!(!is_safe_shell_binary_name("sub/App"));
         assert!(!is_safe_shell_binary_name("App\0Bad"));
         assert!(!launch_shell_app("../bin/sh", ""));
+    }
+
+    #[test]
+    fn decode_png_icon_to_bgra_letterboxes_swizzles_and_rejects_invalid_inputs() {
+        use image::{ImageEncoder, codecs::png::PngEncoder};
+
+        // Non-PNG & oversized inputs must be rejected cleanly
+        assert!(decode_png_icon_to_bgra(b"not a png", 32).is_none());
+        assert!(decode_png_icon_to_bgra(&[], 32).is_none());
+
+        // Encode a 16x8 solid orange-red RGBA PNG (R=0xFF, G=0x6B, B=0x10, A=0xFF)
+        let mut rgba = Vec::with_capacity(16 * 8 * 4);
+        for _ in 0..(16 * 8) {
+            rgba.extend_from_slice(&[0xFF, 0x6B, 0x10, 0xFF]);
+        }
+        let mut png_bytes = Vec::new();
+        PngEncoder::new(&mut png_bytes)
+            .write_image(&rgba, 16, 8, image::ExtendedColorType::Rgba8)
+            .expect("encode test PNG");
+
+        let bgra = decode_png_icon_to_bgra(&png_bytes, 32).expect("decode valid PNG");
+        assert_eq!(bgra.len(), 32 * 32 * 4);
+
+        // Top letterbox margin (y=0) must be transparent; center pixel (16, 16) must be BGRA
+        assert_eq!(&bgra[0..4], &[0, 0, 0, 0]);
+        let center = (16 * 32 + 16) * 4;
+        assert_eq!(bgra[center], 0x10); // B
+        assert_eq!(bgra[center + 1], 0x6B); // G
+        assert_eq!(bgra[center + 2], 0xFF); // R
+        assert_eq!(bgra[center + 3], 0xFF); // A
     }
 }

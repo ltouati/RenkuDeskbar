@@ -63,6 +63,46 @@ fn parse_finite_progress(raw: &str) -> Option<f32> {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
+    if let Some(pos) = args.iter().position(|a| a == "--send-team-icon") {
+        let target_sig = args
+            .iter()
+            .position(|a| a == "--target-sig")
+            .and_then(|i| args.get(i + 1))
+            .map(String::as_str)
+            .unwrap_or("application/x-vnd.Be-TSKB");
+        let Some(team_id) = args.get(pos + 1).and_then(|s| s.parse::<i32>().ok()) else {
+            eprintln!("Usage: Deskbar --send-team-icon <team_id> <name|--clear> [--target-sig <sig>]");
+            return ExitCode::FAILURE;
+        };
+        let arg2 = args.get(pos + 2).map(String::as_str).unwrap_or("--clear");
+        let res = if arg2 == "--clear" {
+            bridge::send_team_icon_ipc(target_sig, team_id, None, None, true)
+        } else {
+            // 16x16 vivid orange-red BGRA32 test badge icon for 'stti' E2E verification
+            let mut bgra = vec![0u8; 16 * 16 * 4];
+            for px in bgra.as_chunks_mut::<4>().0 {
+                px[0] = 0x10; // B
+                px[1] = 0x6B; // G
+                px[2] = 0xFF; // R
+                px[3] = 0xFF; // A
+            }
+            bridge::send_team_icon_ipc(
+                target_sig,
+                team_id,
+                Some(arg2),
+                Some((16, 16, &bgra)),
+                false,
+            )
+        };
+        return match res {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(rc) => {
+                eprintln!("[RenkuDeskbar] --send-team-icon failed: rc={rc}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     let replace_flag = args.iter().any(|a| a == "--replace");
     let preview_flag = args.iter().any(|a| a == "--preview");
     let mode = resolve_launch_mode(

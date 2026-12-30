@@ -5,6 +5,7 @@ fn main() {
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os == "haiku" {
         println!("cargo:rerun-if-changed=cpp/deskbar_bridge.cpp");
+        println!("cargo:rerun-if-changed=cpp/team_icon_store.h");
         println!("cargo:rerun-if-env-changed=HAIKU_SYSROOT");
         println!("cargo:rerun-if-env-changed=RENKU_CROSS_TOOLS");
         println!("cargo:rerun-if-env-changed=CARGO_ENCODED_RUSTFLAGS");
@@ -46,6 +47,7 @@ fn main() {
         cc::Build::new()
             .cpp(true)
             .file("cpp/deskbar_bridge.cpp")
+            .include("cpp")
             .include(&inc)
             .include(&inc_os)
             .include(format!("{}/app", inc_os))

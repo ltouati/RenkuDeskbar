@@ -137,7 +137,12 @@ impl DeskbarView {
                 .into_iter()
                 .enumerate()
                 .map(|(i, slot)| {
-                    let ic = st.icon_for(&slot.app.path, &slot.app.signature);
+                    let ic = st.icon_for_team(
+                        slot.custom_icon_team,
+                        slot.custom_icon_gen,
+                        &slot.app.path,
+                        &slot.app.signature,
+                    );
                     let bounce_gen = st
                         .launch_bounces
                         .generation_for(&slot.app.signature, &slot.app.path);
@@ -150,7 +155,12 @@ impl DeskbarView {
                 .into_iter()
                 .enumerate()
                 .map(|(i, app)| {
-                    let ic = st.icon_for(&app.path, &app.signature);
+                    let ic = st.icon_for_team(
+                        app.custom_icon_team,
+                        app.custom_icon_gen,
+                        &app.path,
+                        &app.signature,
+                    );
                     (i, app, ic)
                 })
                 .collect();
@@ -1132,7 +1142,12 @@ impl DeskbarView {
                 .take(pin_limit)
                 .enumerate()
                 .map(|(i, slot)| {
-                    let ic = st.icon_for(&slot.app.path, &slot.app.signature);
+                    let ic = st.icon_for_team(
+                        slot.custom_icon_team,
+                        slot.custom_icon_gen,
+                        &slot.app.path,
+                        &slot.app.signature,
+                    );
                     let bounce_gen = st
                         .launch_bounces
                         .generation_for(&slot.app.signature, &slot.app.path);
@@ -1146,7 +1161,12 @@ impl DeskbarView {
                     .into_iter()
                     .enumerate()
                     .map(|(i, app)| {
-                        let ic = st.icon_for(&app.path, &app.signature);
+                        let ic = st.icon_for_team(
+                        app.custom_icon_team,
+                        app.custom_icon_gen,
+                        &app.path,
+                        &app.signature,
+                    );
                         (i, app, ic)
                     })
                     .collect()

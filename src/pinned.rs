@@ -126,6 +126,7 @@ pub struct RunningTeam {
     pub window_count: usize,
     pub is_active: bool,
     pub active_window_title: String,
+    pub custom_icon_gen: u32,
 }
 
 /// A pinned icon slot merged with live running state.
@@ -137,6 +138,8 @@ pub struct PinnedSlot {
     pub team_ids: Vec<i32>,
     pub window_count: usize,
     pub active_window_title: String,
+    pub custom_icon_team: Option<i32>,
+    pub custom_icon_gen: u32,
 }
 
 /// An unpinned running application shown after the pinned-apps divider.
@@ -149,6 +152,8 @@ pub struct RunningAppEntry {
     pub window_count: usize,
     pub active: bool,
     pub active_window_title: String,
+    pub custom_icon_team: Option<i32>,
+    pub custom_icon_gen: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -318,6 +323,8 @@ pub fn merge_pinned_and_running(
         let mut window_count = 0usize;
         let mut active = false;
         let mut active_title = String::new();
+        let mut custom_icon_team: Option<i32> = None;
+        let mut custom_icon_gen: u32 = 0;
 
         for t in running {
             if matched_teams.contains(&t.team_id) || is_hidden_shell_signature(&t.signature) {
@@ -327,6 +334,10 @@ pub fn merge_pinned_and_running(
                 matched_teams.insert(t.team_id);
                 team_ids.push(t.team_id);
                 window_count += t.window_count;
+                if t.custom_icon_gen > 0 && (t.is_active || custom_icon_gen == 0) {
+                    custom_icon_team = Some(t.team_id);
+                    custom_icon_gen = t.custom_icon_gen;
+                }
                 if t.is_active {
                     active = true;
                     if !t.active_window_title.is_empty() {
@@ -345,6 +356,8 @@ pub fn merge_pinned_and_running(
             team_ids,
             window_count,
             active_window_title: active_title,
+            custom_icon_team,
+            custom_icon_gen,
         });
     }
 
@@ -364,8 +377,15 @@ pub fn merge_pinned_and_running(
         }) {
             existing.team_ids.push(t.team_id);
             existing.window_count += t.window_count;
+            if t.custom_icon_gen > 0 && (t.is_active || existing.custom_icon_gen == 0) {
+                existing.custom_icon_team = Some(t.team_id);
+                existing.custom_icon_gen = t.custom_icon_gen;
+            }
             if t.is_active {
                 existing.active = true;
+                if !t.name.is_empty() {
+                    existing.name = t.name.clone();
+                }
                 if !t.active_window_title.is_empty() {
                     existing.active_window_title = t.active_window_title.clone();
                 }
@@ -379,6 +399,8 @@ pub fn merge_pinned_and_running(
                 window_count: t.window_count,
                 active: t.is_active,
                 active_window_title: t.active_window_title.clone(),
+                custom_icon_team: (t.custom_icon_gen > 0).then_some(t.team_id),
+                custom_icon_gen: t.custom_icon_gen,
             });
         }
     }
@@ -440,6 +462,7 @@ mod tests {
                 window_count: 1,
                 is_active: false,
                 active_window_title: "Deskbar".into(),
+                custom_icon_gen: 0,
             },
             RunningTeam {
                 team_id: 20,
@@ -449,6 +472,7 @@ mod tests {
                 window_count: 2,
                 is_active: true,
                 active_window_title: "Terminal: ~/projects".into(),
+                custom_icon_gen: 0,
             },
             RunningTeam {
                 team_id: 30,
@@ -458,6 +482,7 @@ mod tests {
                 window_count: 1,
                 is_active: false,
                 active_window_title: "DeskCalc".into(),
+                custom_icon_gen: 0,
             },
         ];
 
@@ -519,6 +544,7 @@ mod tests {
             window_count: 1,
             is_active: true,
             active_window_title: "Terminal".into(),
+            custom_icon_gen: 0,
         }];
         let (slots, _) = merge_pinned_and_running(&dup_store, &teams);
         assert!(slots[0].running);
@@ -566,5 +592,25 @@ mod tests {
         assert!(store.shift_app("application/x-vnd.Test-Clean", "", isize::MIN));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_team_icon_gen_and_name_propagate_into_running_app_entry() {
+        let store = PinnedStore::default();
+        let teams = vec![RunningTeam {
+            team_id: 232,
+            signature: "application/x-vnd.RSL-GuiBridge".into(),
+            path: "/boot/system/bin/rsl-gui".into(),
+            name: "Firefox".into(),
+            window_count: 1,
+            is_active: true,
+            active_window_title: "Mozilla Firefox".into(),
+            custom_icon_gen: 7,
+        }];
+        let (_, unpinned) = merge_pinned_and_running(&store, &teams);
+        assert_eq!(unpinned.len(), 1);
+        assert_eq!(unpinned[0].name, "Firefox");
+        assert_eq!(unpinned[0].custom_icon_gen, 7);
+        assert_eq!(unpinned[0].custom_icon_team, Some(232));
     }
 }

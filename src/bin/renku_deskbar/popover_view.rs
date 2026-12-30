@@ -1743,7 +1743,12 @@ impl PopoverView {
                 .skip(scroll)
                 .take(MAX_VISIBLE_OVERFLOW)
                 .map(|(i, app)| {
-                    let ic = st.icon_for(&app.path, &app.signature);
+                    let ic = st.icon_for_team(
+                        app.custom_icon_team,
+                        app.custom_icon_gen,
+                        &app.path,
+                        &app.signature,
+                    );
                     (i, app, ic)
                 })
                 .collect();

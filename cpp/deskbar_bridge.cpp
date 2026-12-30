@@ -40,6 +40,7 @@
 #include <View.h>
 #include <Window.h>
 
+#include <kernel/fs_attr.h>
 #include <kernel/image.h>
 #include <cerrno>
 #include <fcntl.h>
@@ -60,6 +61,8 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+#include "team_icon_store.h"
 
 // Matches Haiku headers/private/app/MessengerPrivate.h (libbe.so exports _SetTo)
 class BMessenger::Private {
@@ -254,6 +257,8 @@ is_candidate_window(const client_window_info* info, team_id selfTeam)
 static std::mutex gWatcherMutex;
 static std::atomic<uint32_t> gWatcherEvents{0};
 static BLooper* gWatcherLooper = nullptr;
+static std::mutex gTeamIconMutex;
+static renku_deskbar::TeamIconStore gTeamIconStore;
 
 class DeskbarWatcherLooper : public BLooper {
 public:
@@ -268,8 +273,16 @@ public:
 		if (message == nullptr)
 			return;
 		switch (message->what) {
+			case B_SOME_APP_QUIT: {
+				int32 quitTeam = -1;
+				if (message->FindInt32("be:team", &quitTeam) == B_OK && quitTeam > 0) {
+					std::lock_guard<std::mutex> lock(gTeamIconMutex);
+					gTeamIconStore.clear(quitTeam);
+				}
+				gWatcherEvents.fetch_or(kEvApps, std::memory_order_release);
+				return;
+			}
 			case B_SOME_APP_LAUNCHED:
-			case B_SOME_APP_QUIT:
 			case B_SOME_APP_ACTIVATED:
 				gWatcherEvents.fetch_or(kEvApps, std::memory_order_release);
 				return;
@@ -1713,6 +1726,69 @@ public:
 				send_reply_bounded(message, &reply);
 				return B_SKIP_MESSAGE;
 			}
+			case renku_deskbar::kMsgSetTeamIcon: {
+				int32 targetTeam = -1;
+				if (message->FindInt32("team", &targetTeam) != B_OK)
+					targetTeam = message->ReturnAddress().Team();
+
+				status_t status = B_BAD_VALUE;
+				app_info runningInfo;
+				if (targetTeam <= 0
+					|| be_roster == nullptr
+					|| be_roster->GetRunningAppInfo(targetTeam, &runningInfo) != B_OK) {
+					status = (targetTeam <= 0) ? B_BAD_VALUE : B_ENTRY_NOT_FOUND;
+				} else {
+					bool clearAll = false;
+					bool hasClear = (message->FindBool("clear", &clearAll) == B_OK && clearAll);
+					const char* customName = nullptr;
+					bool hasName = (message->FindString("name", &customName) == B_OK);
+					int32 width = 0;
+					int32 height = 0;
+					const void* rawData = nullptr;
+					ssize_t rawSize = 0;
+					bool hasIconFields = message->HasInt32("width")
+						|| message->HasInt32("height")
+						|| message->HasData("rgba", B_RAW_TYPE);
+
+					if (hasClear) {
+						std::lock_guard<std::mutex> lock(gTeamIconMutex);
+						gTeamIconStore.clear(targetTeam);
+						status = B_OK;
+					} else if (!hasName && !hasIconFields) {
+						status = B_BAD_VALUE;
+					} else {
+						bool ok = true;
+						if (hasIconFields) {
+							ok = (message->FindInt32("width", &width) == B_OK
+								&& message->FindInt32("height", &height) == B_OK
+								&& message->FindData("rgba", B_RAW_TYPE, &rawData, &rawSize) == B_OK
+								&& rawData != nullptr && rawSize > 0);
+						}
+						if (ok) {
+							std::lock_guard<std::mutex> lock(gTeamIconMutex);
+							if (hasIconFields) {
+								ok = gTeamIconStore.set_icon(targetTeam, width, height,
+									static_cast<const uint8_t*>(rawData),
+									static_cast<size_t>(rawSize));
+							}
+							if (ok && hasName) {
+								ok = gTeamIconStore.set_name(targetTeam, customName);
+							}
+						}
+						status = ok ? B_OK : B_BAD_VALUE;
+					}
+
+					if (status == B_OK)
+						gWatcherEvents.fetch_or(kEvApps, std::memory_order_release);
+				}
+
+				if (message->IsSourceWaiting()) {
+					BMessage reply(B_REPLY);
+					reply.AddInt32("error", status);
+					send_reply_bounded(message, &reply);
+				}
+				return B_SKIP_MESSAGE;
+			}
 			case kMsgConfigShow: {
 				{
 					std::lock_guard<std::mutex> lock(gIpcMutex);
@@ -1778,11 +1854,13 @@ struct DbTeamRaw {
 	char     path[512];
 	char     name[128];
 	char     active_window_title[256];
+	uint32_t custom_icon_gen;
 };
-static_assert(sizeof(DbTeamRaw) == 1068, "DbTeamRaw ABI mismatch");
+static_assert(sizeof(DbTeamRaw) == 1072, "DbTeamRaw ABI mismatch");
 static_assert(offsetof(DbTeamRaw, signature) == 9, "DbTeamRaw::signature offset");
 static_assert(offsetof(DbTeamRaw, path) == 169, "DbTeamRaw::path offset");
 static_assert(offsetof(DbTeamRaw, name) == 681, "DbTeamRaw::name offset");
+static_assert(offsetof(DbTeamRaw, custom_icon_gen) == 1068, "DbTeamRaw::custom_icon_gen offset");
 static_assert(offsetof(DbTeamRaw, active_window_title) == 809, "DbTeamRaw::active_window_title offset");
 
 struct DbWindowRaw {
@@ -1947,6 +2025,18 @@ renku_db_list_teams(DbTeamRaw* out, int32_t max_count)
 	BList teamList;
 	be_roster->GetAppList(&teamList);
 
+	std::vector<int32_t> liveTeamIds;
+	liveTeamIds.reserve(static_cast<size_t>(teamList.CountItems()));
+	for (int32 i = 0; i < teamList.CountItems(); ++i) {
+		team_id t = static_cast<team_id>(reinterpret_cast<intptr_t>(teamList.ItemAt(i)));
+		if (t > 0)
+			liveTeamIds.push_back(t);
+	}
+	{
+		std::lock_guard<std::mutex> lock(gTeamIconMutex);
+		gTeamIconStore.prune_except(liveTeamIds.data(), liveTeamIds.size());
+	}
+
 	int32_t written = 0;
 	for (int32 i = 0; i < teamList.CountItems() && written < max_count; ++i) {
 		team_id team = static_cast<team_id>(reinterpret_cast<intptr_t>(teamList.ItemAt(i)));
@@ -1966,6 +2056,13 @@ renku_db_list_teams(DbTeamRaw* out, int32_t max_count)
 		dst.team_id = team;
 		copy_str(dst.signature, sizeof(dst.signature), info.signature);
 		copy_str(dst.name, sizeof(dst.name), info.ref.name);
+		{
+			std::lock_guard<std::mutex> lock(gTeamIconMutex);
+			char customName[sizeof(dst.name)];
+			if (gTeamIconStore.copy_name(team, customName, sizeof(customName)))
+				copy_str(dst.name, sizeof(dst.name), customName);
+			dst.custom_icon_gen = gTeamIconStore.icon_generation(team);
+		}
 
 		BEntry entry(&info.ref, true);
 		BPath path;
@@ -1982,6 +2079,47 @@ renku_db_list_teams(DbTeamRaw* out, int32_t max_count)
 		written++;
 	}
 	return written;
+}
+
+int32_t
+renku_db_load_team_custom_icon(int32_t team_id, uint8_t* out_bgra, uint32_t out_len)
+{
+	if (team_id <= 0 || out_bgra == nullptr || out_len < renku_deskbar::kStoredIconBytes)
+		return 0;
+	std::lock_guard<std::mutex> lock(gTeamIconMutex);
+	return gTeamIconStore.copy_icon_32(team_id, out_bgra, out_len) ? 1 : 0;
+}
+
+int32_t
+renku_db_send_team_icon_ipc(const char* target_sig, int32_t team_id,
+	const char* name, int32_t width, int32_t height,
+	const uint8_t* bgra, uint32_t bgra_len, uint8_t clear_flag)
+{
+	if (target_sig == nullptr || target_sig[0] == '\0' || team_id <= 0)
+		return -1;
+	BMessenger target(target_sig);
+	if (!target.IsValid())
+		return -2;
+	BMessage msg(renku_deskbar::kMsgSetTeamIcon);
+	msg.AddInt32("team", team_id);
+	if (clear_flag != 0) {
+		msg.AddBool("clear", true);
+	} else {
+		if (name != nullptr && name[0] != '\0')
+			msg.AddString("name", name);
+		if (width > 0 && height > 0 && bgra != nullptr && bgra_len > 0) {
+			msg.AddInt32("width", width);
+			msg.AddInt32("height", height);
+			msg.AddData("rgba", B_RAW_TYPE, bgra, bgra_len);
+		}
+	}
+	BMessage reply;
+	if (target.SendMessage(&msg, &reply, 2000000, 2000000) != B_OK)
+		return -3;
+	int32 err = B_ERROR;
+	if (reply.FindInt32("error", &err) != B_OK)
+		return -4;
+	return err == B_OK ? 0 : static_cast<int32_t>(err);
 }
 
 int32_t
@@ -2659,6 +2797,32 @@ renku_db_inspect_app_path(const char* path, char* out_sig, uint32_t sig_cap,
 	if (entry.GetName(nameBuf) == B_OK)
 		copy_str(out_name, name_cap, nameBuf);
 	return 0;
+}
+
+int32_t
+renku_db_read_icon_png_attr(const char* path, uint8_t* out_buf, uint32_t out_cap)
+{
+	if (path == nullptr || path[0] == '\0' || out_buf == nullptr || out_cap < 8)
+		return -1;
+	static constexpr uint32_t kMaxIconPngBytes = 65536;
+	uint32_t cap = std::min(out_cap, kMaxIconPngBytes);
+
+	BEntry entry(path, true);
+	if (entry.InitCheck() != B_OK || !entry.Exists())
+		return -2;
+	BNode node(&entry);
+	if (node.InitCheck() != B_OK)
+		return -3;
+	attr_info ai;
+	if (node.GetAttrInfo("RSL:ICON_PNG", &ai) != B_OK)
+		return 0;
+	if (ai.size < 8 || static_cast<uint64_t>(ai.size) > cap)
+		return -4;
+	ssize_t n = node.ReadAttr("RSL:ICON_PNG", B_ANY_TYPE, 0, out_buf,
+		static_cast<size_t>(ai.size));
+	if (n != ai.size)
+		return -5;
+	return static_cast<int32_t>(n);
 }
 
 int32_t

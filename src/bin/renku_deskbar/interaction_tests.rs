@@ -977,6 +977,8 @@ fn popover_escape_dismisses_all_modes_and_app_context_pin_mutates_store() {
                             active: false,
                             window_count: 1,
                             active_window_title: String::new(),
+                            custom_icon_team: None,
+                            custom_icon_gen: 0,
                         }],
                         anchor,
                         cx,

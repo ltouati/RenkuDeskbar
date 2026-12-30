@@ -135,6 +135,31 @@ impl DeskbarModel {
         img
     }
 
+    pub fn icon_for_team(
+        &mut self,
+        custom_team: Option<i32>,
+        custom_gen: u32,
+        path: &str,
+        signature: &str,
+    ) -> Option<Arc<RenderImage>> {
+        if let Some(team_id) = custom_team.filter(|&t| t > 0 && custom_gen > 0) {
+            let key = format!("custom:{team_id}:{custom_gen}");
+            if let Some(cached) = self.icon_cache.get(&key) {
+                return cached;
+            }
+            if let Some(img) = bridge::load_team_custom_icon_bgra(team_id)
+                .and_then(|bytes| bgra_to_render_image(32, 32, bytes))
+            {
+                if let Some(evicted) = self.icon_cache.insert(key, Some(img.clone())) {
+                    self.stale_bar_images.push(evicted.clone());
+                    self.stale_preview_images.push(evicted);
+                }
+                return Some(img);
+            }
+        }
+        self.icon_for(path, signature)
+    }
+
     pub fn apply_bar_window_rect(&mut self, next_rect: ScreenRect) -> bool {
         let pos_changed = (next_rect.x - self.bar_rect.x).abs() >= 1.0
             || (next_rect.y - self.bar_rect.y).abs() >= 1.0;
