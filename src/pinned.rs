@@ -372,8 +372,11 @@ pub fn merge_pinned_and_running(
             continue;
         }
         if let Some(existing) = unpinned.iter_mut().find(|u| {
-            (!u.signature.is_empty() && u.signature.eq_ignore_ascii_case(&t.signature))
-                || (!u.path.is_empty() && u.path == t.path)
+            if !u.signature.is_empty() && !t.signature.is_empty() {
+                u.signature.eq_ignore_ascii_case(&t.signature)
+            } else {
+                !u.path.is_empty() && u.path == t.path
+            }
         }) {
             existing.team_ids.push(t.team_id);
             existing.window_count += t.window_count;
@@ -612,5 +615,40 @@ mod tests {
         assert_eq!(unpinned[0].name, "Firefox");
         assert_eq!(unpinned[0].custom_icon_gen, 7);
         assert_eq!(unpinned[0].custom_icon_team, Some(232));
+    }
+
+    #[test]
+    fn distinct_signatures_sharing_host_binary_stay_separate_running_apps() {
+        let store = PinnedStore::default();
+        let teams = vec![
+            RunningTeam {
+                team_id: 601,
+                signature: "application/x-vnd.RSL-App.google-chrome".into(),
+                path: "/boot/system/bin/rsl-gui".into(),
+                name: "WebGL Aquarium - Google Chrome".into(),
+                window_count: 1,
+                is_active: true,
+                active_window_title: "WebGL Aquarium - Google Chrome".into(),
+                custom_icon_gen: 11,
+            },
+            RunningTeam {
+                team_id: 602,
+                signature: "application/x-vnd.RSL-App.code".into(),
+                path: "/boot/system/bin/rsl-gui".into(),
+                name: "main.rs - Visual Studio Code".into(),
+                window_count: 1,
+                is_active: false,
+                active_window_title: "main.rs - Visual Studio Code".into(),
+                custom_icon_gen: 12,
+            },
+        ];
+        let (_, unpinned) = merge_pinned_and_running(&store, &teams);
+        assert_eq!(unpinned.len(), 2);
+        assert_eq!(unpinned[0].name, "WebGL Aquarium - Google Chrome");
+        assert_eq!(unpinned[0].team_ids, vec![601]);
+        assert_eq!(unpinned[0].custom_icon_gen, 11);
+        assert_eq!(unpinned[1].name, "main.rs - Visual Studio Code");
+        assert_eq!(unpinned[1].team_ids, vec![602]);
+        assert_eq!(unpinned[1].custom_icon_gen, 12);
     }
 }
