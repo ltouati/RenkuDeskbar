@@ -17,8 +17,8 @@ use gpui::prelude::FluentBuilder;
 use gpui::{
     App, Context, ElementId, Entity, FocusHandle, ImageSource, InteractiveElement, IntoElement,
     KeyDownEvent, MouseButton, ParentElement, Render, RenderImage, ScrollDelta, ScrollEvent,
-    SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div, img, px, rgb,
-    rgba,
+    SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div, img, px, relative,
+    rgb, rgba,
 };
 use renku_deskbar::bridge;
 use renku_deskbar::deskbar_anim::{
@@ -514,6 +514,7 @@ impl PopoverView {
         selected_rel: Option<usize>,
         p: Palette,
         mm: MenuMetrics,
+        menu_h: f32,
         labels: &MenuPaneLabels,
     ) -> gpui::AnyElement {
         let icon_u32 = mm.icon_size as u32;
@@ -521,6 +522,7 @@ impl PopoverView {
         let back_icon_u32 = (mm.small_icon_size + 1.0).round() as u32;
         let mut pane_col = div()
             .flex_1()
+            .min_h_0()
             .w_full()
             .h_full()
             .flex()
@@ -821,9 +823,12 @@ impl PopoverView {
         let mut scroll_wrap = div()
             .id(("db-menu-scroll-body", pane_tag))
             .flex_1()
+            .min_h_0()
             .w_full()
+            .h_full()
             .flex()
             .flex_row()
+            .items_stretch()
             .gap(px(4.0))
             .overflow_hidden()
             .child(list_col);
@@ -857,35 +862,31 @@ impl PopoverView {
         }
 
         if pane.total_entries > pane.visible_rows {
-            let track_h = if pane.folder_title.is_some() {
-                258.0f32
-            } else {
-                292.0f32
-            };
-            let thumb_h = ((pane.visible_rows as f32 / pane.total_entries as f32) * track_h)
-                .clamp(28.0, track_h);
-            let frac = if max_scroll > 0 {
-                pane.scroll_offset as f32 / max_scroll as f32
-            } else {
-                0.0
-            };
-            let thumb_top = frac * (track_h - thumb_h);
+            let track_h = mm.menu_list_height(menu_h, pane.folder_title.is_some());
+            let (top_frac, thumb_frac) = MenuMetrics::scrollbar_thumb_fractions(
+                pane.total_entries,
+                pane.visible_rows,
+                pane.scroll_offset,
+                track_h,
+            );
+            let bar_w = (5.0 * mm.scale).round().clamp(5.0, 8.0);
+            let bar_r = (bar_w * 0.5).ceil();
             scroll_wrap = scroll_wrap.child(
                 div()
                     .relative()
-                    .w(px(5.0))
-                    .h(px(track_h))
-                    .rounded(px(3.0))
+                    .w(px(bar_w))
+                    .h_full()
+                    .rounded(px(bar_r))
                     .bg(rgba(p.btn_hover_rgba))
                     .flex_shrink_0()
                     .child(
                         div()
                             .absolute()
-                            .top(px(thumb_top))
+                            .top(relative(top_frac))
                             .left(px(0.0))
-                            .w(px(5.0))
-                            .h(px(thumb_h))
-                            .rounded(px(3.0))
+                            .w(px(bar_w))
+                            .h(relative(thumb_frac))
+                            .rounded(px(bar_r))
                             .bg(rgb(p.subtext)),
                     ),
             );
@@ -905,6 +906,7 @@ impl PopoverView {
             p,
             mm,
             menu_w,
+            menu_h,
             cur_pos,
             always_on_top,
             auto_hide,
@@ -932,7 +934,7 @@ impl PopoverView {
         ) = self.model.update(cx, |st, _| {
             let p = st.palette();
             let mm = st.menu_metrics();
-            let (menu_w, _) = mm.renku_menu_size(st.screen.bounds.w, st.screen.bounds.h);
+            let (menu_w, menu_h) = mm.renku_menu_size(st.screen.bounds.w, st.screen.bounds.h);
             let cur_pos = st.settings.position;
             let always_on_top = st.settings.always_on_top;
             let auto_hide = st.settings.auto_hide;
@@ -1004,6 +1006,7 @@ impl PopoverView {
                 p,
                 mm,
                 menu_w,
+                menu_h,
                 cur_pos,
                 always_on_top,
                 auto_hide,
@@ -1081,6 +1084,7 @@ impl PopoverView {
 
         let tabs = div()
             .w_full()
+            .flex_shrink_0()
             .flex()
             .flex_row()
             .gap(px(4.0))
@@ -1108,6 +1112,7 @@ impl PopoverView {
         let search_active = !menu_search.trim().is_empty();
         let mut body = div()
             .flex_1()
+            .min_h_0()
             .w_full()
             .py(px(6.0))
             .flex()
@@ -1400,6 +1405,7 @@ impl PopoverView {
                 sel_rel,
                 p,
                 mm,
+                menu_h,
                 &pane_labels,
             );
             if let Some((pose, out_pane)) = slide_render {
@@ -1412,12 +1418,14 @@ impl PopoverView {
                     None,
                     p,
                     mm,
+                    menu_h,
                     &pane_labels,
                 );
                 body = body.child(
                     div()
                         .relative()
                         .flex_1()
+                        .min_h_0()
                         .w_full()
                         .overflow_hidden()
                         .child(
@@ -1453,6 +1461,7 @@ impl PopoverView {
         // Bottom footer: About RenkuOS + Restart + Shut Down
         let footer = div()
             .w_full()
+            .flex_shrink_0()
             .pt(px(7.0))
             .border_t_1()
             .border_color(rgb(p.footer_sep))

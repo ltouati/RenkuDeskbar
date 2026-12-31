@@ -104,6 +104,53 @@ impl MenuMetrics {
         (menu_w - 22.0).max(280.0)
     }
 
+    /// Available vertical height for the scrollable menu list inside a Renku menu
+    /// popover of total height `menu_h`, accounting for outer padding/borders,
+    /// tabs, search bar, footer, and optional folder back-header.
+    pub fn menu_list_height(&self, menu_h: f32, has_folder_header: bool) -> f32 {
+        let footer_h = 16.0 + (self.footer_font * 1.45).max(self.small_icon_size);
+        let chrome_h = 22.0 + self.tab_h + 17.0 + self.search_h + footer_h;
+        let folder_h = if has_folder_header {
+            self.row_h + 9.0
+        } else {
+            0.0
+        };
+        (menu_h - chrome_h - folder_h).max(self.row_h)
+    }
+
+    /// Number of complete rows that fit inside the Renku menu list viewport
+    /// (rows of height `self.row_h` separated by `2px` gaps).
+    pub fn visible_menu_rows(&self, menu_h: f32, has_folder_header: bool) -> usize {
+        let list_h = self.menu_list_height(menu_h, has_folder_header);
+        let pitch = self.row_h + 2.0;
+        (((list_h + 2.0) / pitch).floor() as usize).max(1)
+    }
+
+    /// Computes proportional `(top_frac, height_frac)` in `0.0..=1.0` for a
+    /// full-height scrollbar track so the thumb starts flush at `0.0` when
+    /// `scroll_offset == 0` and reaches `1.0` when `scroll_offset == max_scroll`.
+    pub fn scrollbar_thumb_fractions(
+        total_entries: usize,
+        visible_rows: usize,
+        scroll_offset: usize,
+        track_h: f32,
+    ) -> (f32, f32) {
+        if total_entries == 0 || visible_rows >= total_entries {
+            return (0.0, 1.0);
+        }
+        let min_thumb_frac = if track_h.is_finite() && track_h > 28.0 {
+            (28.0 / track_h).min(1.0)
+        } else {
+            0.25
+        };
+        let thumb_frac =
+            (visible_rows as f32 / total_entries as f32).clamp(min_thumb_frac, 1.0);
+        let max_scroll = total_entries - visible_rows;
+        let frac = (scroll_offset.min(max_scroll) as f32) / (max_scroll as f32);
+        let top_frac = frac * (1.0 - thumb_frac);
+        (top_frac, thumb_frac)
+    }
+
     /// Two-column position card width inside the Position tab.
     pub fn pos_card_width(&self, menu_w: f32) -> f32 {
         // Account for 10px horizontal padding + 1px border on each side (22px total)
@@ -1237,6 +1284,26 @@ mod tests {
         assert!(m15.pane_width(w15) > 500.0);
         assert!(m15.pos_card_width(w15) * 2.0 + 6.0 <= w15 - 20.0);
         assert_eq!(m15.clock_menu_size(), (396.0, 249.0));
+
+        // Scrollable list height and visible row count scale with menu_h (never stuck at 1x 292px)
+        let h1 = m1.renku_menu_size(1920.0, 1080.0).1;
+        let list_h1 = m1.menu_list_height(h1, false);
+        let list_h15 = m15.menu_list_height(h15, false);
+        assert!(list_h1 > 320.0 && list_h15 > 500.0);
+        let rows1 = m1.visible_menu_rows(h1, false);
+        let rows15 = m15.visible_menu_rows(h15, false);
+        assert!(rows1 >= 10 && rows15 >= 12);
+        assert!(
+            (rows15 as f32) * m15.row_h + ((rows15 - 1) as f32) * 2.0 <= list_h15 + 0.5,
+            "visible rows must fit cleanly inside list viewport without clipping"
+        );
+        // Scrollbar thumb spans 0.0 at top and reaches exact 1.0 at max_scroll
+        let (top0, th) = MenuMetrics::scrollbar_thumb_fractions(50, rows15, 0, list_h15);
+        assert_eq!(top0, 0.0);
+        assert!(th > 0.0 && th < 1.0);
+        let (top_end, th_end) =
+            MenuMetrics::scrollbar_thumb_fractions(50, rows15, 50 - rows15, list_h15);
+        assert!((top_end + th_end - 1.0).abs() < 1e-5);
     }
 
     #[test]

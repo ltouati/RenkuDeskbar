@@ -7,7 +7,7 @@
 use crate::types::{
     AppDropTarget, BoundedIconCache, ContextMenuTarget, MenuSlideAnim, Palette, PinDragState,
     PopoverMode, PreparedMenuPane, PreparedMenuRow, PreviewContent, PreviewWindowCard, ShellApp,
-    VISIBLE_MENU_FOLDER_ROWS, VISIBLE_MENU_ROOT_ROWS, bgra_to_render_image,
+    bgra_to_render_image,
 };
 use gpui::{AnyWindowHandle, AppContext, Context, RenderImage};
 use gpui_renku::RenkuPlatform;
@@ -529,12 +529,14 @@ impl DeskbarModel {
         }
     }
 
-    /// Prepares ONLY the visible slice (`<= 11` rows) of the currently navigated
-    /// menu folder or inline search results, avoiding deep clones at 60 FPS.
+    /// Prepares ONLY the visible rows that fit the live menu viewport height for
+    /// the currently navigated folder or inline search results, avoiding deep clones at 60 FPS.
     pub fn prepare_active_menu_pane(&mut self, section: MenuSection) -> PreparedMenuPane {
+        let mm = self.menu_metrics();
+        let (_, menu_h) = mm.renku_menu_size(self.screen.bounds.w, self.screen.bounds.h);
         let search_active = !self.menu_search.trim().is_empty();
         if search_active {
-            let visible_rows = VISIBLE_MENU_FOLDER_ROWS;
+            let visible_rows = mm.visible_menu_rows(menu_h, false);
             let hits = filter_menu_entries(
                 &self.menu_apps,
                 &self.menu_prefs,
@@ -584,7 +586,7 @@ impl DeskbarModel {
         }
 
         if section == MenuSection::Recent {
-            let visible_rows = VISIBLE_MENU_FOLDER_ROWS;
+            let visible_rows = mm.visible_menu_rows(menu_h, false);
             let total_entries = self.menu_recent.len();
             let max_scroll = total_entries.saturating_sub(visible_rows);
             let scroll_offset = self.menu_nav.scroll_offset().min(max_scroll);
@@ -625,11 +627,7 @@ impl DeskbarModel {
         }
 
         let folder_title = self.menu_nav.current_folder().map(str::to_string);
-        let visible_rows = if folder_title.is_some() {
-            VISIBLE_MENU_FOLDER_ROWS.saturating_sub(1)
-        } else {
-            VISIBLE_MENU_ROOT_ROWS.saturating_sub(1)
-        };
+        let visible_rows = mm.visible_menu_rows(menu_h, folder_title.is_some());
         let (total_entries, max_scroll, scroll_offset, slice_meta) = {
             let entries = self.menu_nav.resolve(self.menu_root_for(section));
             let total_entries = entries.len();

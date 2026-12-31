@@ -13,8 +13,8 @@ use crate::types::{
 };
 use gpui::{
     AppContext, Application, Bounds, Entity, KeyDownEvent, Keystroke, Modifiers, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, Point, WindowBounds,
-    WindowOptions, point, px, size,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, Point, ScrollDelta, ScrollEvent,
+    ScrollSource, TouchPhase, WindowBounds, WindowOptions, point, px, size,
 };
 use gpui_renku::RenkuPlatform;
 use renku_deskbar::bridge::{self, ScreenInfo, TeamWindowInfo, TrayStatus};
@@ -1044,4 +1044,148 @@ fn popover_escape_dismisses_all_modes_and_app_context_pin_mutates_store() {
 
     let _ = std::fs::remove_dir_all(&dir);
     assert!(passed.get(), "popover escape/context headless test did not complete");
+}
+
+#[test]
+fn popover_renku_menu_hidpi_fills_viewport_and_scrolls_to_bottom() {
+    let dir = fresh_temp_dir("popover_hidpi_scroll");
+    let platform = RenkuPlatform::new_headless_software(2);
+    let platform_run = platform.clone();
+    let passed = Rc::new(Cell::new(false));
+    let passed_run = passed.clone();
+    let dir_run = dir.clone();
+
+    Application::with_platform(platform).run(move |cx| {
+        let model = build_test_model(
+            platform_run,
+            &dir_run,
+            DeskbarSettings::default(),
+            sample_pins(),
+            cx,
+        );
+        let apps: Vec<MenuAppEntry> = (0..30)
+            .map(|i| MenuAppEntry {
+                name: format!("App {i:02}"),
+                path: format!("/boot/system/apps/App{i:02}"),
+                is_preference: false,
+                is_folder: false,
+                children: Vec::new(),
+            })
+            .collect();
+
+        model.update(cx, |st, _| {
+            st.screen.bounds = ScreenRect::new(0.0, 0.0, 2048.0, 1280.0);
+            st.menu_font_size = 18.0;
+            st.menu_apps = apps;
+        });
+
+        let (pop_w, pop_h) = model
+            .read(cx)
+            .menu_metrics()
+            .renku_menu_size(2048.0, 1280.0);
+        let model_win = model.clone();
+        let open_task = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(0.0), px(0.0)),
+                    size(px(pop_w), px(pop_h)),
+                ))),
+                titlebar: None,
+                ..Default::default()
+            },
+            move |window, cx| {
+                let any = window.window_handle();
+                model_win.update(cx, |m, _| {
+                    m.popover_handle = Some(any);
+                    m.popover = PopoverMode::RenkuMenu {
+                        section: MenuSection::Applications,
+                        anchor_local: ScreenRect::new(8.0, 4.0, 104.0, 36.0),
+                    };
+                });
+                cx.new(|cx| PopoverView::new(model_win.clone(), cx))
+            },
+        );
+
+        let passed_task = passed_run.clone();
+        cx.spawn(async move |cx| {
+            let pop_handle = open_task.await.unwrap();
+            let pop_any: gpui::AnyWindowHandle = pop_handle.into();
+            let draw = |cx: &mut gpui::AsyncApp| {
+                let _ = cx.update_window(pop_any, |_, window, cx| {
+                    let _ = window.draw(cx);
+                });
+            };
+            let dispatch = |cx: &mut gpui::AsyncApp, ev: PlatformInput| {
+                let _ = cx.update_window(pop_any, |_, window, cx| {
+                    window.dispatch_event(ev, cx);
+                });
+            };
+
+            draw(cx);
+
+            let (visible_rows, max_scroll, list_h) = cx.update(|cx| {
+                let pane = model
+                    .update(cx, |st, _| st.prepare_active_menu_pane(MenuSection::Applications));
+                let mm = model.read(cx).menu_metrics();
+                let expected_rows = mm.visible_menu_rows(pop_h, false);
+                assert_eq!(pane.visible_rows, expected_rows);
+                assert!(
+                    pane.visible_rows >= 12,
+                    "HiDPI 18px RenkuMenu must fill viewport with >=12 visible rows, got {}",
+                    pane.visible_rows
+                );
+                assert_eq!(pane.rows.len(), pane.visible_rows);
+                let list_h = mm.menu_list_height(pop_h, false);
+                assert!(list_h > 500.0);
+                (pane.visible_rows, pane.max_scroll, list_h)
+            });
+
+            // Scroll down via real mouse wheel events until reaching bottom
+            for _ in 0..15 {
+                dispatch(
+                    cx,
+                    PlatformInput::Scroll(ScrollEvent {
+                        position: Point::new(px(pop_w * 0.5), px(pop_h * 0.5)),
+                        delta: ScrollDelta::Lines(Point::new(0.0, -1.0)),
+                        modifiers: Modifiers::default(),
+                        touch_phase: TouchPhase::Moved,
+                        source: ScrollSource::default(),
+                    }),
+                );
+                draw(cx);
+            }
+
+            cx.update(|cx| {
+                let pane = model
+                    .update(cx, |st, _| st.prepare_active_menu_pane(MenuSection::Applications));
+                assert_eq!(pane.scroll_offset, max_scroll);
+                let (top_frac, thumb_frac) = renku_deskbar::menu::MenuMetrics::scrollbar_thumb_fractions(
+                    pane.total_entries,
+                    visible_rows,
+                    pane.scroll_offset,
+                    list_h,
+                );
+                assert!(
+                    (top_frac + thumb_frac - 1.0).abs() < 1e-5,
+                    "scrollbar thumb must reach exact bottom of full-height track (got top={top_frac}, h={thumb_frac})"
+                );
+            });
+
+            cx.update(|cx| {
+                model.update(cx, |m, _| {
+                    m.live_preview.shutdown();
+                    m.preview_session.close();
+                });
+                passed_task.set(true);
+                cx.quit();
+            });
+        })
+        .detach();
+    });
+
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        passed.get(),
+        "HiDPI RenkuMenu scroll/viewport headless test did not complete"
+    );
 }
