@@ -356,6 +356,7 @@ pub struct MenuPaneLabels {
     pub empty_folder: String,
     pub empty_recent: String,
     pub no_results: String,
+    pub clear_search: String,
 }
 
 pub fn parse_open_menu_arg(arg: &str) -> Option<(MenuSection, Vec<String>)> {

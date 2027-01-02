@@ -6,7 +6,9 @@
 
 #![forbid(unsafe_code)]
 
-use renku_kit::{read_bounded_file_nofollow, safe_locale_code, user_home_dir};
+use renku_kit::{
+    detect_system_locale, read_bounded_file_nofollow, safe_locale_code, user_home_dir,
+};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -26,13 +28,7 @@ pub struct Catalog {
 
 impl Catalog {
     pub fn from_system_locale() -> Self {
-        let raw = std::env::var("LC_ALL")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .or_else(|| std::env::var("LC_MESSAGES").ok().filter(|s| !s.is_empty()))
-            .or_else(|| std::env::var("LANG").ok().filter(|s| !s.is_empty()))
-            .unwrap_or_else(|| "en".to_string());
-        Self::for_locale(&raw)
+        Self::for_locale(&detect_system_locale(None))
     }
 
     pub fn for_locale(locale: &str) -> Self {
@@ -128,10 +124,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_five_locales_cover_every_english_key() {
+    fn all_five_locales_cover_every_english_key_without_internal_jargon() {
         let en = Catalog::for_locale("en");
         assert!(en.entries.len() >= 25);
-        for loc in ["fr", "de", "es", "ja"] {
+        assert_eq!(en.tr("Deskbar Preferences"), "Deskbar Preferences");
+        assert_eq!(en.tr("Clear Search"), "Clear Search");
+        for loc in ["en", "fr", "de", "es", "ja"] {
             let cat = Catalog::for_locale(loc);
             for key in en.entries.keys() {
                 assert!(
@@ -139,7 +137,36 @@ mod tests {
                     "locale {loc} missing key '{key}'"
                 );
             }
+            for (k, v) in &cat.entries {
+                assert!(
+                    !v.contains("RenkuDeskbar"),
+                    "locale {loc} key '{k}' leaks internal component name: '{v}'"
+                );
+                assert!(
+                    !v.contains("vertical rail"),
+                    "locale {loc} key '{k}' contains internal jargon: '{v}'"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn detect_system_locale_and_haiku_hmf1_payload_resolve_cleanly() {
+        assert_eq!(detect_system_locale(Some("fr_FR.UTF-8")), "fr");
+        assert_eq!(detect_system_locale(Some("ja-JP")), "ja");
+        assert_eq!(detect_system_locale(Some("../../etc/passwd")), "en");
+
+        // Verify Haiku HMF1 Locale settings parsing via renku_kit
+        let mut hmf1 = b"HMF1\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00language\0\x00\x00de_DE\0".to_vec();
+        assert_eq!(
+            renku_kit::parse_haiku_locale_settings(&hmf1).as_deref(),
+            Some("de")
+        );
+        hmf1[0..4].copy_from_slice(b"NOPE");
+        assert_eq!(renku_kit::parse_haiku_locale_settings(&hmf1), None);
+
+        let sys_cat = Catalog::from_system_locale();
+        assert!(["en", "fr", "de", "es", "ja"].contains(&sys_cat.lang()));
     }
 
     #[test]

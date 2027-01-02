@@ -47,6 +47,32 @@ use std::time::{Duration, Instant};
 
 const MAX_DROPPED_PATHS_PER_BATCH: usize = 16;
 
+/// Selects the adaptive tick sleep duration (ms) for [`DeskbarView`]'s
+/// background sync loop. Halves the idle wakeup floor from 250 ms (4 Hz) to
+/// 500 ms (2 Hz) when seconds are hidden while keeping watcher events, IPC
+/// commands, and live team updates responsive.
+pub fn idle_tick_interval_ms(
+    animating: bool,
+    preview_open: bool,
+    popover_or_hover_busy: bool,
+    edge_active: bool,
+    show_seconds: bool,
+) -> u64 {
+    if animating {
+        16
+    } else if preview_open {
+        33
+    } else if popover_or_hover_busy {
+        40
+    } else if edge_active {
+        120
+    } else if show_seconds {
+        250
+    } else {
+        500
+    }
+}
+
 /// Single GPUI-owned authoritative state model for both Window 0 (Deskbar) and
 /// Window 1 (Floating Popover), eliminating `Rc<RefCell<...>>` and guaranteeing
 /// every state mutation notifies observing views automatically.
@@ -1706,16 +1732,12 @@ impl DeskbarModel {
             });
         }
 
-        if self.edge_ctrl.is_animating() {
-            16u64
-        } else if matches!(self.popover, PopoverMode::WindowPreview(_)) {
-            33u64
-        } else if self.is_popover_open() || self.hover_ctrl.is_busy() {
-            40u64
-        } else if edge_active {
-            120u64
-        } else {
-            250u64
-        }
+        idle_tick_interval_ms(
+            self.edge_ctrl.is_animating(),
+            matches!(self.popover, PopoverMode::WindowPreview(_)),
+            self.is_popover_open() || self.hover_ctrl.is_busy(),
+            edge_active,
+            self.settings.show_seconds,
+        )
     }
 }

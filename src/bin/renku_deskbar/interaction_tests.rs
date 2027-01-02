@@ -1189,3 +1189,231 @@ fn popover_renku_menu_hidpi_fills_viewport_and_scrolls_to_bottom() {
         "HiDPI RenkuMenu scroll/viewport headless test did not complete"
     );
 }
+
+#[test]
+fn popover_renku_menu_search_caret_empty_cta_and_interactive_scrollbar() {
+    let dir = fresh_temp_dir("popover_caret_cta_scroll");
+    let platform = RenkuPlatform::new_headless_software(2);
+    let platform_run = platform.clone();
+    let passed = Rc::new(Cell::new(false));
+    let passed_run = passed.clone();
+    let dir_run = dir.clone();
+
+    Application::with_platform(platform).run(move |cx| {
+        let model = build_test_model(
+            platform_run,
+            &dir_run,
+            DeskbarSettings::default(),
+            sample_pins(),
+            cx,
+        );
+        let apps: Vec<MenuAppEntry> = (0..30)
+            .map(|i| MenuAppEntry {
+                name: format!("App {i:02}"),
+                path: format!("/boot/system/apps/App{i:02}"),
+                is_preference: false,
+                is_folder: false,
+                children: Vec::new(),
+            })
+            .collect();
+        model.update(cx, |st, _| {
+            st.screen.bounds = ScreenRect::new(0.0, 0.0, 2048.0, 1280.0);
+            st.menu_font_size = 18.0;
+            st.menu_apps = apps;
+        });
+
+        let (pop_w, pop_h) = model
+            .read(cx)
+            .menu_metrics()
+            .renku_menu_size(2048.0, 1280.0);
+        let model_win = model.clone();
+        let open_task = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(0.0), px(0.0)),
+                    size(px(pop_w), px(pop_h)),
+                ))),
+                titlebar: None,
+                ..Default::default()
+            },
+            move |window, cx| {
+                let any = window.window_handle();
+                model_win.update(cx, |m, _| {
+                    m.popover_handle = Some(any);
+                    m.popover = PopoverMode::RenkuMenu {
+                        section: MenuSection::Applications,
+                        anchor_local: ScreenRect::new(8.0, 4.0, 104.0, 36.0),
+                    };
+                });
+                cx.new(|cx| PopoverView::new(model_win.clone(), cx))
+            },
+        );
+
+        let passed_task = passed_run.clone();
+        cx.spawn(async move |cx| {
+            let pop_handle = open_task.await.unwrap();
+            let pop_any: gpui::AnyWindowHandle = pop_handle.into();
+            let draw = |cx: &mut gpui::AsyncApp| {
+                let _ = cx.update_window(pop_any, |_, window, cx| {
+                    let _ = window.draw(cx);
+                });
+            };
+            let dispatch = |cx: &mut gpui::AsyncApp, ev: PlatformInput| {
+                let _ = cx.update_window(pop_any, |_, window, cx| {
+                    window.dispatch_event(ev, cx);
+                });
+            };
+
+            draw(cx);
+
+            // 1. Caret is armed & visible on RenkuMenu Applications search bar
+            let _ = pop_handle.update(cx, |view, _, _| {
+                assert!(
+                    view.is_search_caret_armed(),
+                    "search caret blink timer must arm when RenkuMenu search bar is visible"
+                );
+                assert!(
+                    view.is_search_caret_visible(),
+                    "search caret must start solid visible"
+                );
+            });
+
+            // 2. Interactive scrollbar: click bottom track to page down, then drag thumb
+            let mm = cx.update(|cx| model.read(cx).menu_metrics());
+            let list_top = 10.0 + mm.tab_h + 6.0 + mm.search_h + 5.0;
+            let list_h = mm.menu_list_height(pop_h, false);
+            let sb_x = pop_w - 13.0;
+            dispatch(cx, mouse_down(MouseButton::Left, sb_x, list_top + list_h - 20.0));
+            draw(cx);
+            let paged_offset = cx.update(|cx| model.read(cx).menu_nav.scroll_offset());
+            assert!(
+                paged_offset > 0,
+                "clicking below scrollbar thumb must page down (got offset={paged_offset})"
+            );
+
+            // Click above thumb to page back to top
+            dispatch(cx, mouse_down(MouseButton::Left, sb_x, list_top + 10.0));
+            draw(cx);
+            let back_offset = cx.update(|cx| model.read(cx).menu_nav.scroll_offset());
+            assert_eq!(
+                back_offset, 0,
+                "clicking above scrollbar thumb must page back up to 0"
+            );
+
+            // Drag scrollbar thumb down and release
+            let thumb_y = list_top + 20.0;
+            dispatch(cx, mouse_down(MouseButton::Left, sb_x, thumb_y));
+            dispatch(
+                cx,
+                mouse_move(Some(MouseButton::Left), sb_x, thumb_y + list_h * 0.5),
+            );
+            dispatch(
+                cx,
+                mouse_up(MouseButton::Left, sb_x, thumb_y + list_h * 0.5),
+            );
+            draw(cx);
+            let dragged_offset = cx.update(|cx| model.read(cx).menu_nav.scroll_offset());
+            assert!(
+                dragged_offset > 0,
+                "dragging scrollbar thumb must scroll the menu list (got offset={dragged_offset})"
+            );
+
+            // 3. Type unmatched query -> empty state with inline "Clear Search" button
+            for ch in ["z", "z", "z", "z"] {
+                dispatch(cx, key_char(ch));
+            }
+            draw(cx);
+            cx.update(|cx| {
+                let st = model.read(cx);
+                assert_eq!(st.menu_search, "zzzz");
+            });
+            let _ = pop_handle.update(cx, |view, _, _| {
+                assert!(view.is_search_caret_visible());
+            });
+            // Scan vertically through centered empty state to click "Clear Search" CTA
+            let mut cleared_via_cta = false;
+            let mut y = list_top + list_h * 0.35;
+            while y < list_top + list_h * 0.75 {
+                dispatch(cx, mouse_down(MouseButton::Left, pop_w * 0.5, y));
+                draw(cx);
+                if cx.update(|cx| model.read(cx).menu_search.is_empty()) {
+                    cleared_via_cta = true;
+                    break;
+                }
+                y += 10.0;
+            }
+            assert!(
+                cleared_via_cta,
+                "clicking inline 'Clear Search' button in empty state must clear menu_search"
+            );
+            let _ = pop_handle.update(cx, |view, _, _| {
+                assert!(view.is_search_caret_armed());
+                assert!(view.is_search_caret_visible());
+            });
+
+            // 4. Switching to Position tab hides search bar and disarms caret to 0 Hz
+            cx.update(|cx| {
+                model.update(cx, |st, cx| {
+                    st.popover = PopoverMode::RenkuMenu {
+                        section: MenuSection::Position,
+                        anchor_local: ScreenRect::new(8.0, 4.0, 104.0, 36.0),
+                    };
+                    cx.notify();
+                });
+            });
+            draw(cx);
+            let _ = pop_handle.update(cx, |view, _, _| {
+                assert!(
+                    !view.is_search_caret_armed(),
+                    "caret blink timer must disarm to 0 Hz on Position tab"
+                );
+            });
+
+            // 5. Switching back to Applications re-arms caret, and closing popover disarms to 0 Hz
+            cx.update(|cx| {
+                model.update(cx, |st, cx| {
+                    st.popover = PopoverMode::RenkuMenu {
+                        section: MenuSection::Applications,
+                        anchor_local: ScreenRect::new(8.0, 4.0, 104.0, 36.0),
+                    };
+                    cx.notify();
+                });
+            });
+            draw(cx);
+            let _ = pop_handle.update(cx, |view, _, _| {
+                assert!(
+                    view.is_search_caret_armed(),
+                    "caret blink timer must re-arm when returning to Applications tab"
+                );
+            });
+
+            cx.update(|cx| {
+                model.update(cx, |st, cx| {
+                    st.hide_popover(cx);
+                });
+            });
+            let _ = pop_handle.update(cx, |view, _, _| {
+                assert!(
+                    !view.is_search_caret_armed(),
+                    "caret blink timer must disarm immediately to 0 Hz when popover closes"
+                );
+            });
+
+            cx.update(|cx| {
+                model.update(cx, |m, _| {
+                    m.live_preview.shutdown();
+                    m.preview_session.close();
+                });
+                passed_task.set(true);
+                cx.quit();
+            });
+        })
+        .detach();
+    });
+
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        passed.get(),
+        "caret, empty-search CTA, and interactive scrollbar test did not complete"
+    );
+}

@@ -52,7 +52,7 @@ Clock & Startup	RenkuDeskbar		時計と起動
 Screen Position	RenkuDeskbar		画面上の位置
 Behavior	RenkuDeskbar		動作
 Show live window previews on hover	RenkuDeskbar		ホバー時にライブウィンドウプレビューを表示
-Expand vertical rail	RenkuDeskbar		縦向きバーを展開表示
+Show full app list in vertical layout	RenkuDeskbar		縦向きレイアウトですべてのアプリを表示
 Shows all pinned and running apps in Left or Right positions.	RenkuDeskbar		左右配置時に固定および起動中のアプリをすべて表示します。
 Reset Pinned Apps	RenkuDeskbar		固定アプリを初期化
 Restore Defaults	RenkuDeskbar		初期設定に戻す
@@ -60,21 +60,21 @@ Clock	RenkuDeskbar		時計
 Show date in clock	RenkuDeskbar		時計に日付を表示
 Show seconds	RenkuDeskbar		秒を表示
 Startup	RenkuDeskbar		起動設定
-Start RenkuDeskbar automatically at boot	RenkuDeskbar		起動時に RenkuDeskbar を自動開始
+Start Modern Deskbar automatically at boot	RenkuDeskbar		起動時にモダン Deskbar を自動開始
 Replaces the classic Deskbar when RenkuOS boots. Uncheck and restart to revert.	RenkuDeskbar		RenkuOS 起動時に従来の Deskbar を置き換えます。オフにして再起動すると元に戻ります。
-Active now: RenkuDeskbar	RenkuDeskbar		現在の状態: RenkuDeskbar
+Active now: Modern Deskbar	RenkuDeskbar		現在の状態: モダン Deskbar
 Active now: Classic Deskbar	RenkuDeskbar		現在の状態: 従来の Deskbar
 Active now: Not running	RenkuDeskbar		現在の状態: 停止中
-Switch to RenkuDeskbar Now	RenkuDeskbar		今すぐ RenkuDeskbar に切替
+Switch to Modern Deskbar	RenkuDeskbar		モダン Deskbar に切り替え
 Pinned apps:	RenkuDeskbar		固定アプリ:
 Settings saved.	RenkuDeskbar		設定を保存しました。
-RenkuDeskbar enabled at boot.	RenkuDeskbar		起動時の RenkuDeskbar を有効にしました。
+Modern Deskbar enabled at boot.	RenkuDeskbar		起動時のモダン Deskbar を有効にしました。
 Classic Deskbar restored for next boot.	RenkuDeskbar		次回起動時に従来の Deskbar に戻ります。
 Pinned apps restored to defaults.	RenkuDeskbar		固定アプリを初期状態に戻しました。
 Defaults restored.	RenkuDeskbar		初期設定に戻しました。
-Switched to RenkuDeskbar.	RenkuDeskbar		RenkuDeskbar に切り替えました。
-Switching to RenkuDeskbar…	RenkuDeskbar		RenkuDeskbar に切り替えています…
-Could not launch RenkuDeskbar.	RenkuDeskbar		RenkuDeskbar を起動できませんでした。
+Switched to Modern Deskbar.	RenkuDeskbar		モダン Deskbar に切り替えました。
+Switching to Modern Deskbar…	RenkuDeskbar		モダン Deskbar に切り替えています…
+Could not launch Modern Deskbar.	RenkuDeskbar		モダン Deskbar を起動できませんでした。
 Could not save settings.	RenkuDeskbar		設定を保存できませんでした。
 Could not update boot setting.	RenkuDeskbar		起動設定を更新できませんでした。
 Recent	RenkuDeskbar		最近使った項目
@@ -90,3 +90,5 @@ Time Preferences…	RenkuDeskbar		時刻設定…
 Minimized	RenkuDeskbar		最小化
 No matches	RenkuDeskbar		一致する項目がありません
 No recent items	RenkuDeskbar		最近の項目はありません
+Deskbar Preferences	RenkuDeskbar		Deskbar 設定
+Clear Search	RenkuDeskbar		検索をクリア

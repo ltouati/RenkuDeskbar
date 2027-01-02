@@ -19,6 +19,8 @@ stop_pid() {
 case_binaries_and_prefs_headless() {
   test -x /boot/system/apps/Deskbar
   test -x /boot/system/preferences/RenkuDeskbar
+  /boot/system/apps/Deskbar --help | grep -q -- "--preview"
+  /boot/system/preferences/RenkuDeskbar --help | grep -q -- "--appearance"
   timeout 30 /boot/system/preferences/RenkuDeskbar --headless-frames 5 --appearance light --locale en
 }
 

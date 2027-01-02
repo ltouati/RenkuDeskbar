@@ -52,7 +52,7 @@ Clock & Startup	RenkuDeskbar		Reloj e inicio
 Screen Position	RenkuDeskbar		Posición en pantalla
 Behavior	RenkuDeskbar		Comportamiento
 Show live window previews on hover	RenkuDeskbar		Mostrar vistas previas al pasar el puntero
-Expand vertical rail	RenkuDeskbar		Expandir barra vertical
+Show full app list in vertical layout	RenkuDeskbar		Mostrar todas las apps en disposición vertical
 Shows all pinned and running apps in Left or Right positions.	RenkuDeskbar		Muestra todas las apps fijadas y abiertas a la izquierda o derecha.
 Reset Pinned Apps	RenkuDeskbar		Restablecer fijadas
 Restore Defaults	RenkuDeskbar		Valores predeterminados
@@ -60,21 +60,21 @@ Clock	RenkuDeskbar		Reloj
 Show date in clock	RenkuDeskbar		Mostrar fecha en el reloj
 Show seconds	RenkuDeskbar		Mostrar segundos
 Startup	RenkuDeskbar		Inicio
-Start RenkuDeskbar automatically at boot	RenkuDeskbar		Iniciar RenkuDeskbar automáticamente al arrancar
+Start Modern Deskbar automatically at boot	RenkuDeskbar		Iniciar el Deskbar moderno al arrancar
 Replaces the classic Deskbar when RenkuOS boots. Uncheck and restart to revert.	RenkuDeskbar		Reemplaza el Deskbar clásico al iniciar RenkuOS. Desmarca y reinicia para revertir.
-Active now: RenkuDeskbar	RenkuDeskbar		Activo: RenkuDeskbar
+Active now: Modern Deskbar	RenkuDeskbar		Activo: Deskbar moderno
 Active now: Classic Deskbar	RenkuDeskbar		Activo: Deskbar clásico
 Active now: Not running	RenkuDeskbar		Activo: Detenido
-Switch to RenkuDeskbar Now	RenkuDeskbar		Cambiar a RenkuDeskbar ahora
+Switch to Modern Deskbar	RenkuDeskbar		Cambiar a Deskbar moderno
 Pinned apps:	RenkuDeskbar		Fijadas:
 Settings saved.	RenkuDeskbar		Preferencias guardadas.
-RenkuDeskbar enabled at boot.	RenkuDeskbar		RenkuDeskbar activado al inicio.
+Modern Deskbar enabled at boot.	RenkuDeskbar		Deskbar moderno activado al inicio.
 Classic Deskbar restored for next boot.	RenkuDeskbar		Deskbar clásico restaurado para el próximo inicio.
 Pinned apps restored to defaults.	RenkuDeskbar		Apps fijadas restablecidas.
 Defaults restored.	RenkuDeskbar		Valores predeterminados restaurados.
-Switched to RenkuDeskbar.	RenkuDeskbar		Cambiado a RenkuDeskbar.
-Switching to RenkuDeskbar…	RenkuDeskbar		Cambiando a RenkuDeskbar…
-Could not launch RenkuDeskbar.	RenkuDeskbar		No se pudo iniciar RenkuDeskbar.
+Switched to Modern Deskbar.	RenkuDeskbar		Cambiado a Deskbar moderno.
+Switching to Modern Deskbar…	RenkuDeskbar		Cambiando a Deskbar moderno…
+Could not launch Modern Deskbar.	RenkuDeskbar		No se pudo iniciar el Deskbar moderno.
 Could not save settings.	RenkuDeskbar		No se pudieron guardar las preferencias.
 Could not update boot setting.	RenkuDeskbar		No se pudo actualizar la opción de inicio.
 Recent	RenkuDeskbar		Recientes
@@ -90,3 +90,5 @@ Time Preferences…	RenkuDeskbar		Preferencias de hora…
 Minimized	RenkuDeskbar		Minimizada
 No matches	RenkuDeskbar		Sin coincidencias
 No recent items	RenkuDeskbar		Sin elementos recientes
+Deskbar Preferences	RenkuDeskbar		Preferencias de Deskbar
+Clear Search	RenkuDeskbar		Borrar búsqueda

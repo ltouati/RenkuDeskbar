@@ -80,6 +80,63 @@ fn parse_headless_frames(raw: &str) -> u32 {
         .clamp(1, MAX_HEADLESS_FRAMES)
 }
 
+fn should_print_help(args: &[OsString]) -> bool {
+    args.iter()
+        .skip(1)
+        .any(|a| matches!(a.to_str(), Some("-h" | "--help")))
+}
+
+fn prefs_help_text() -> &'static str {
+    concat!(
+        "Usage: RenkuDeskbar [OPTIONS]\n",
+        "\n",
+        "Options:\n",
+        "  -h, --help                   Show this help message and exit\n",
+        "  --tab <0|1|layout|clock|startup|boot>\n",
+        "                               Select the initial preferences tab\n",
+        "  --appearance <dark|light>    Override light or dark appearance (preserves system font metrics)\n",
+        "  --locale <en|fr|de|es|ja>    Override UI language\n",
+        "  --headless-frames <N>        Render N headless frames and exit\n",
+    )
+}
+
+/// Resolves the active `HaikuTheme` for Deskbar Preferences, preserving the live
+/// system font sizes and `ControlLook` metrics whenever `--appearance dark|light`
+/// overrides the color palette so HiDPI scaling (e.g. 18 pt) is never lost.
+fn resolve_prefs_theme(system: &HaikuTheme, appearance_override: Option<bool>) -> HaikuTheme {
+    let mut theme = match appearance_override {
+        Some(true) => HaikuTheme::dark(),
+        Some(false) => HaikuTheme::light(),
+        None => *system,
+    };
+    if appearance_override.is_some() {
+        theme.plain_font_size = system.plain_font_size;
+        theme.bold_font_size = system.bold_font_size;
+        theme.fixed_font_size = system.fixed_font_size;
+        theme.menu_font_size = system.menu_font_size;
+        theme.double_arrows = system.double_arrows;
+        theme.proportional_scrollbar = system.proportional_scrollbar;
+        theme.knob_style = system.knob_style;
+        theme.min_knob_size = system.min_knob_size;
+        theme.zsnake_menus = system.zsnake_menus;
+        theme.control_look = system.control_look;
+        theme.subpixel_antialiasing = system.subpixel_antialiasing;
+        theme.hinting_mode = system.hinting_mode;
+        theme.average_weight = system.average_weight;
+        theme.subpixel_ordering_regular = system.subpixel_ordering_regular;
+    }
+    theme
+}
+
+fn prefs_ui_scale(theme: &HaikuTheme) -> f32 {
+    let fs = if theme.plain_font_size.is_finite() {
+        theme.plain_font_size.clamp(8.0, 72.0)
+    } else {
+        12.0
+    };
+    (fs / 12.0).max(1.0)
+}
+
 fn position_card_height(m: &ControlLookMetrics) -> f32 {
     (m.plain_font + 28.0).ceil()
 }
@@ -304,11 +361,15 @@ impl DeskbarPrefsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        cx.observe_window_appearance(window, |this, _win, cx| {
-            if this.force_appearance.is_none() {
-                this.theme = HaikuTheme::from_system();
-                cx.notify();
-            }
+        let ui_scale = prefs_ui_scale(&theme);
+        window.set_rem_size(px(16.0 * ui_scale));
+
+        cx.observe_window_appearance(window, |this, win, cx| {
+            let sys = HaikuTheme::from_system();
+            this.theme = resolve_prefs_theme(&sys, this.force_appearance);
+            let next_scale = prefs_ui_scale(&this.theme);
+            win.set_rem_size(px(16.0 * next_scale));
+            cx.notify();
         })
         .detach();
 
@@ -380,7 +441,7 @@ impl DeskbarPrefsView {
             Ok(()) => {
                 self.boot_enabled = is_boot_autostart_enabled(&self.launch_override_path);
                 let key = if self.boot_enabled {
-                    "RenkuDeskbar enabled at boot."
+                    "Modern Deskbar enabled at boot."
                 } else {
                     "Classic Deskbar restored for next boot."
                 };
@@ -420,7 +481,7 @@ impl DeskbarPrefsView {
 
     fn switch_to_renku_now(&mut self, cx: &mut Context<Self>) {
         if bridge::switch_to_renku_deskbar() {
-            self.set_feedback("Switching to RenkuDeskbar…", false);
+            self.set_feedback("Switching to Modern Deskbar…", false);
             cx.spawn(async move |this, cx| {
                 cx.background_executor()
                     .timer(Duration::from_millis(1200))
@@ -428,16 +489,16 @@ impl DeskbarPrefsView {
                 let _ = this.update(cx, |view, cx| {
                     view.runtime_status = bridge::deskbar_runtime_status();
                     if view.runtime_status == DeskbarRuntimeStatus::RenkuDeskbarActive {
-                        view.set_feedback("Switched to RenkuDeskbar.", false);
+                        view.set_feedback("Switched to Modern Deskbar.", false);
                     } else {
-                        view.set_feedback("Could not launch RenkuDeskbar.", true);
+                        view.set_feedback("Could not launch Modern Deskbar.", true);
                     }
                     cx.notify();
                 });
             })
             .detach();
         } else {
-            self.set_feedback("Could not launch RenkuDeskbar.", true);
+            self.set_feedback("Could not launch Modern Deskbar.", true);
         }
     }
 
@@ -457,6 +518,7 @@ impl DeskbarPrefsView {
         let colors = position_card_colors(&self.theme, selected);
         let label = self.catalog.tr(pos.label_key()).to_string();
 
+        let icon_px = (20.0 * prefs_ui_scale(&self.theme)).round().clamp(20.0, 32.0);
         let pos_id = pos.to_haiku_location() as usize;
         let card = div()
             .id(("prefs-pos-card", pos_id))
@@ -484,11 +546,11 @@ impl DeskbarPrefsView {
             .child(
                 img(deskbar_icon_image(
                     DeskbarIcon::PositionGlyph(pos),
-                    20,
+                    icon_px as u32,
                     colors.icon_fg,
                 ))
-                .w(px(20.0))
-                .h(px(20.0))
+                .w(px(icon_px))
+                .h(px(icon_px))
                 .flex_shrink_0(),
             )
             .child(
@@ -723,7 +785,7 @@ impl DeskbarPrefsView {
                         .gap(px(2.0))
                         .child(renku_checkbox(
                             &self.theme,
-                            self.catalog.tr("Expand vertical rail"),
+                            self.catalog.tr("Show full app list in vertical layout"),
                             self.settings.expanded,
                             cx.listener(|this, _ev, _win, cx| {
                                 let mut next = this.settings.clone();
@@ -813,8 +875,9 @@ impl DeskbarPrefsView {
             self.sample_tray.month,
         );
 
+        let scale = prefs_ui_scale(&self.theme);
         let mut clock_preview_chip = renku_box(&self.theme)
-            .w(px(148.0))
+            .w(px((148.0 * scale).round()))
             .flex_shrink_0()
             .px(px(12.0))
             .py(px(8.0))
@@ -900,7 +963,7 @@ impl DeskbarPrefsView {
         let (status_dot, status_label) = match self.runtime_status {
             DeskbarRuntimeStatus::RenkuDeskbarActive => (
                 STATUS_ACTIVE_GREEN,
-                self.catalog.tr("Active now: RenkuDeskbar").to_string(),
+                self.catalog.tr("Active now: Modern Deskbar").to_string(),
             ),
             DeskbarRuntimeStatus::ClassicDeskbarActive => (
                 STATUS_CLASSIC_AMBER,
@@ -912,6 +975,7 @@ impl DeskbarPrefsView {
             ),
         };
 
+        let dot_px = (9.0 * scale).round().clamp(9.0, 14.0);
         let mut runtime_row = div()
             .w_full()
             .flex()
@@ -927,9 +991,9 @@ impl DeskbarPrefsView {
                     .gap(px(8.0))
                     .child(
                         div()
-                            .w(px(9.0))
-                            .h(px(9.0))
-                            .rounded(px(5.0))
+                            .w(px(dot_px))
+                            .h(px(dot_px))
+                            .rounded(px((dot_px * 0.5).ceil()))
                             .bg(rgb(status_dot))
                             .flex_shrink_0(),
                     )
@@ -944,7 +1008,7 @@ impl DeskbarPrefsView {
         if self.runtime_status != DeskbarRuntimeStatus::RenkuDeskbarActive {
             runtime_row = runtime_row.child(renku_button(
                 &self.theme,
-                self.catalog.tr("Switch to RenkuDeskbar Now"),
+                self.catalog.tr("Switch to Modern Deskbar"),
                 ButtonStyle::Default,
                 cx.listener(|this, _ev, _win, cx| {
                     this.switch_to_renku_now(cx);
@@ -975,7 +1039,7 @@ impl DeskbarPrefsView {
                         .gap(px(4.0))
                         .child(renku_checkbox(
                             &self.theme,
-                            self.catalog.tr("Start RenkuDeskbar automatically at boot"),
+                            self.catalog.tr("Start Modern Deskbar automatically at boot"),
                             self.boot_enabled,
                             cx.listener(|this, _ev, _win, cx| {
                                 this.toggle_boot_autostart();
@@ -1090,6 +1154,10 @@ impl Render for DeskbarPrefsView {
 
 fn main() -> std::process::ExitCode {
     let args: Vec<OsString> = std::env::args_os().collect();
+    if should_print_help(&args) {
+        print!("{}", prefs_help_text());
+        return std::process::ExitCode::SUCCESS;
+    }
     let mut headless_frames: Option<u32> = None;
     let mut locale_override: Option<String> = None;
     let mut appearance_override: Option<bool> = None;
@@ -1147,11 +1215,9 @@ fn main() -> std::process::ExitCode {
         Some(loc) => Catalog::for_locale(&loc),
         None => Catalog::from_system_locale(),
     };
-    let theme = match appearance_override {
-        Some(true) => HaikuTheme::dark(),
-        Some(false) => HaikuTheme::light(),
-        None => HaikuTheme::from_system(),
-    };
+    let system_theme = HaikuTheme::from_system();
+    let theme = resolve_prefs_theme(&system_theme, appearance_override);
+    let window_title = catalog.tr("Deskbar Preferences").to_string();
 
     let animate_ui = headless_frames.is_none();
     let (win_w, win_h) = compute_window_size(&theme.metrics());
@@ -1162,7 +1228,7 @@ fn main() -> std::process::ExitCode {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("RenkuDeskbar".into()),
+                    title: Some(window_title.into()),
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -1603,7 +1669,7 @@ mod tests {
                 let _ = handle.update(cx, |v, _, _| {
                     let fb = v.status_feedback.as_ref().expect("boot enabled feedback");
                     assert!(!fb.is_error);
-                    assert_eq!(fb.message, "RenkuDeskbar enabled at boot.");
+                    assert_eq!(fb.message, "Modern Deskbar enabled at boot.");
                 });
 
                 dispatch(cx, mouse_down(80.0, boot_y));
@@ -1625,5 +1691,71 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         assert!(passed.get(), "RenkuDeskbarPrefs headless interaction test did not complete");
+    }
+
+    #[test]
+    fn appearance_override_preserves_hidpi_font_size_and_system_metrics() {
+        let mut sys = HaikuTheme::light();
+        sys.plain_font_size = 18.0;
+        sys.bold_font_size = 18.0;
+        sys.fixed_font_size = 16.0;
+        sys.menu_font_size = 18.0;
+        sys.double_arrows = true;
+        sys.knob_style = 2;
+        sys.min_knob_size = 20;
+
+        let dark = resolve_prefs_theme(&sys, Some(true));
+        assert!(dark.is_dark());
+        assert_eq!(dark.plain_font_size, 18.0);
+        assert_eq!(dark.bold_font_size, 18.0);
+        assert_eq!(dark.fixed_font_size, 16.0);
+        assert_eq!(dark.menu_font_size, 18.0);
+        assert!(dark.double_arrows);
+        assert_eq!(dark.knob_style, 2);
+        assert_eq!(dark.min_knob_size, 20);
+        assert_eq!(prefs_ui_scale(&dark), 1.5);
+
+        let light = resolve_prefs_theme(&sys, Some(false));
+        assert!(!light.is_dark());
+        assert_eq!(light.plain_font_size, 18.0);
+        assert_eq!(prefs_ui_scale(&light), 1.5);
+
+        let inherited = resolve_prefs_theme(&sys, None);
+        assert_eq!(inherited.plain_font_size, 18.0);
+    }
+
+    #[test]
+    fn prefs_help_flag_and_localized_window_title() {
+        assert!(should_print_help(&[
+            OsString::from("RenkuDeskbar"),
+            OsString::from("-h")
+        ]));
+        assert!(should_print_help(&[
+            OsString::from("RenkuDeskbar"),
+            OsString::from("--help")
+        ]));
+        assert!(!should_print_help(&[
+            OsString::from("RenkuDeskbar"),
+            OsString::from("--tab"),
+            OsString::from("0")
+        ]));
+        let text = prefs_help_text();
+        assert!(text.contains("--appearance"));
+        assert!(text.contains("--locale"));
+        assert!(text.contains("--tab"));
+        assert!(text.contains("--headless-frames"));
+
+        assert_eq!(
+            Catalog::for_locale("en").tr("Deskbar Preferences"),
+            "Deskbar Preferences"
+        );
+        assert_eq!(
+            Catalog::for_locale("fr").tr("Deskbar Preferences"),
+            "Préférences de Deskbar"
+        );
+        assert_eq!(
+            Catalog::for_locale("ja").tr("Deskbar Preferences"),
+            "Deskbar 設定"
+        );
     }
 }

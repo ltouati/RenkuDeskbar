@@ -52,7 +52,7 @@ Clock & Startup	RenkuDeskbar		Uhr & Systemstart
 Screen Position	RenkuDeskbar		Bildschirmposition
 Behavior	RenkuDeskbar		Verhalten
 Show live window previews on hover	RenkuDeskbar		Live-Fenstervorschau beim Überfahren anzeigen
-Expand vertical rail	RenkuDeskbar		Vertikale Leiste erweitern
+Show full app list in vertical layout	RenkuDeskbar		Vollständige App-Liste im vertikalen Layout anzeigen
 Shows all pinned and running apps in Left or Right positions.	RenkuDeskbar		Zeigt alle angehefteten und laufenden Apps links oder rechts an.
 Reset Pinned Apps	RenkuDeskbar		Angeheftete zurücksetzen
 Restore Defaults	RenkuDeskbar		Standard wiederherstellen
@@ -60,21 +60,21 @@ Clock	RenkuDeskbar		Uhr
 Show date in clock	RenkuDeskbar		Datum in der Uhr anzeigen
 Show seconds	RenkuDeskbar		Sekunden anzeigen
 Startup	RenkuDeskbar		Systemstart
-Start RenkuDeskbar automatically at boot	RenkuDeskbar		RenkuDeskbar beim Systemstart automatisch laden
+Start Modern Deskbar automatically at boot	RenkuDeskbar		Modernen Deskbar beim Systemstart laden
 Replaces the classic Deskbar when RenkuOS boots. Uncheck and restart to revert.	RenkuDeskbar		Ersetzt die klassische Deskbar beim Start von RenkuOS. Zum Zurücksetzen abwählen und neu starten.
-Active now: RenkuDeskbar	RenkuDeskbar		Aktiv: RenkuDeskbar
+Active now: Modern Deskbar	RenkuDeskbar		Aktiv: Moderner Deskbar
 Active now: Classic Deskbar	RenkuDeskbar		Aktiv: Klassische Deskbar
 Active now: Not running	RenkuDeskbar		Aktiv: Nicht gestartet
-Switch to RenkuDeskbar Now	RenkuDeskbar		Jetzt zu RenkuDeskbar wechseln
+Switch to Modern Deskbar	RenkuDeskbar		Zu modernem Deskbar wechseln
 Pinned apps:	RenkuDeskbar		Angeheftet:
 Settings saved.	RenkuDeskbar		Einstellungen gespeichert.
-RenkuDeskbar enabled at boot.	RenkuDeskbar		RenkuDeskbar für den Systemstart aktiviert.
+Modern Deskbar enabled at boot.	RenkuDeskbar		Moderner Deskbar für den Systemstart aktiviert.
 Classic Deskbar restored for next boot.	RenkuDeskbar		Klassische Deskbar für den nächsten Start wiederhergestellt.
 Pinned apps restored to defaults.	RenkuDeskbar		Angeheftete Apps zurückgesetzt.
 Defaults restored.	RenkuDeskbar		Standardwerte wiederhergestellt.
-Switched to RenkuDeskbar.	RenkuDeskbar		Zu RenkuDeskbar gewechselt.
-Switching to RenkuDeskbar…	RenkuDeskbar		Wechsle zu RenkuDeskbar…
-Could not launch RenkuDeskbar.	RenkuDeskbar		RenkuDeskbar konnte nicht gestartet werden.
+Switched to Modern Deskbar.	RenkuDeskbar		Zu modernem Deskbar gewechselt.
+Switching to Modern Deskbar…	RenkuDeskbar		Wechsle zu modernem Deskbar…
+Could not launch Modern Deskbar.	RenkuDeskbar		Moderner Deskbar konnte nicht gestartet werden.
 Could not save settings.	RenkuDeskbar		Einstellungen konnten nicht gespeichert werden.
 Could not update boot setting.	RenkuDeskbar		Systemstart-Option konnte nicht geändert werden.
 Recent	RenkuDeskbar		Zuletzt
@@ -90,3 +90,5 @@ Time Preferences…	RenkuDeskbar		Zeiteinstellungen…
 Minimized	RenkuDeskbar		Minimiert
 No matches	RenkuDeskbar		Keine Treffer
 No recent items	RenkuDeskbar		Keine letzten Elemente
+Deskbar Preferences	RenkuDeskbar		Deskbar-Einstellungen
+Clear Search	RenkuDeskbar		Suche löschen

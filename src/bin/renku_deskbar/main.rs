@@ -61,8 +61,35 @@ fn parse_finite_progress(raw: &str) -> Option<f32> {
         .map(|v| v.clamp(0.0, 1.0))
 }
 
+fn should_print_help(args: &[String]) -> bool {
+    args.iter().skip(1).any(|a| a == "-h" || a == "--help")
+}
+
+fn deskbar_help_text() -> &'static str {
+    concat!(
+        "Usage: Deskbar [OPTIONS]\n",
+        "\n",
+        "Options:\n",
+        "  -h, --help                         Show this help message and exit\n",
+        "  --preview                          Run in preview mode alongside an existing Deskbar\n",
+        "  --replace                          Stop the existing system Deskbar and claim system Deskbar\n",
+        "  --position <POS>                   Override position (bottom|top|left-top|right-top|left-bottom|right-bottom)\n",
+        "  --appearance <dark|light>          Override light or dark appearance\n",
+        "  --locale <en|fr|de|es|ja>          Override UI language\n",
+        "  --open-preview <APP|any>           Open live window preview popover on startup\n",
+        "  --open-menu[=<SECTION>]            Open app menu (applications|recent|preferences|position|folder:<path>)\n",
+        "  --menu-slide-progress <0.0..1.0>   Freeze folder slide transition progress\n",
+        "  --send-team-icon <ID> <NAME|--clear> [--target-sig <SIG>]\n",
+        "                                     Send a custom team icon IPC message\n",
+    )
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
+    if should_print_help(&args) {
+        print!("{}", deskbar_help_text());
+        return ExitCode::SUCCESS;
+    }
     if let Some(pos) = args.iter().position(|a| a == "--send-team-icon") {
         let target_sig = args
             .iter()
@@ -653,5 +680,33 @@ mod tests {
                 "pin_badge_fg contrast {ratio:.2} < 4.5 (dark={dark})"
             );
         }
+    }
+
+    #[test]
+    fn help_flag_parsing_and_usage_text() {
+        assert!(should_print_help(&["Deskbar".into(), "-h".into()]));
+        assert!(should_print_help(&["Deskbar".into(), "--help".into()]));
+        assert!(should_print_help(&[
+            "Deskbar".into(),
+            "--preview".into(),
+            "--help".into()
+        ]));
+        assert!(!should_print_help(&["Deskbar".into(), "--preview".into()]));
+        let text = deskbar_help_text();
+        assert!(text.contains("--preview"));
+        assert!(text.contains("--position"));
+        assert!(text.contains("--appearance"));
+        assert!(text.contains("--locale"));
+    }
+
+    #[test]
+    fn idle_tick_interval_halves_idle_wakeups_when_seconds_hidden() {
+        use crate::model::idle_tick_interval_ms;
+        assert_eq!(idle_tick_interval_ms(true, false, false, false, false), 16);
+        assert_eq!(idle_tick_interval_ms(false, true, false, false, false), 33);
+        assert_eq!(idle_tick_interval_ms(false, false, true, false, false), 40);
+        assert_eq!(idle_tick_interval_ms(false, false, false, true, false), 120);
+        assert_eq!(idle_tick_interval_ms(false, false, false, false, true), 250);
+        assert_eq!(idle_tick_interval_ms(false, false, false, false, false), 500);
     }
 }

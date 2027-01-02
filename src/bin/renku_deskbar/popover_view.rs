@@ -16,15 +16,16 @@ use crate::types::{
 use gpui::prelude::FluentBuilder;
 use gpui::{
     App, Context, ElementId, Entity, FocusHandle, ImageSource, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, ParentElement, Render, RenderImage, ScrollDelta, ScrollEvent,
-    SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div, img, px, relative,
-    rgb, rgba,
+    KeyDownEvent, MouseButton, MouseMoveEvent, ParentElement, Render, RenderImage, ScrollDelta,
+    ScrollEvent, SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div, img,
+    px, relative, rgb, rgba,
 };
 use renku_deskbar::bridge;
 use renku_deskbar::deskbar_anim::{
     DESKBAR_HIGHLIGHT_MS, DESKBAR_TOGGLE_MS, unique_window_token_id,
 };
 use renku_deskbar::icons::{DeskbarIcon, deskbar_icon_image};
+use renku_kit::CaretBlinkState;
 use renku_kit::animation::{AnimColor, Motion, RenkuAnimateExt, ms};
 use std::collections::HashMap;
 use renku_deskbar::menu::{
@@ -42,19 +43,262 @@ use std::sync::Arc;
 const ABOUT_SYSTEM_PATH: &str = "/boot/system/apps/AboutSystem";
 const TIME_PREFS_PATH: &str = "/boot/system/preferences/Time";
 
+#[derive(Debug, Clone, Copy)]
+struct MenuScrollDrag {
+    anchor_y: f32,
+    anchor_offset: usize,
+    travel_px: f32,
+    max_scroll: usize,
+    visible_rows: usize,
+}
+
+fn is_renku_menu_search_visible(mode: &PopoverMode) -> bool {
+    matches!(
+        mode,
+        PopoverMode::RenkuMenu { section, .. } if *section != MenuSection::Position
+    )
+}
+
 pub struct PopoverView {
     model: Entity<DeskbarModel>,
     focus_handle: FocusHandle,
+    search_caret: CaretBlinkState,
+    was_search_visible: bool,
+    menu_scroll_drag: Option<MenuScrollDrag>,
     _sub: Subscription,
 }
 
 impl PopoverView {
     pub fn new(model: Entity<DeskbarModel>, cx: &mut Context<Self>) -> Self {
-        let _sub = cx.observe(&model, |_, _, cx| cx.notify());
+        let _sub = cx.observe(&model, |this, model, cx| {
+            let search_visible = is_renku_menu_search_visible(&model.read(cx).popover);
+            if !search_visible {
+                this.search_caret.disarm();
+                this.menu_scroll_drag = None;
+            } else if !this.was_search_visible {
+                this.search_caret.reset();
+            }
+            this.was_search_visible = search_visible;
+            cx.notify();
+        });
         Self {
             model,
             focus_handle: cx.focus_handle(),
+            search_caret: CaretBlinkState::new(),
+            was_search_visible: false,
+            menu_scroll_drag: None,
             _sub,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn is_search_caret_armed(&self) -> bool {
+        self.search_caret.is_timer_armed()
+    }
+
+    #[cfg(test)]
+    pub fn is_search_caret_visible(&self) -> bool {
+        self.search_caret.is_visible()
+    }
+
+    fn clear_menu_search(&mut self, cx: &mut Context<Self>) {
+        self.search_caret.reset();
+        self.menu_scroll_drag = None;
+        self.model.update(cx, |s, cx| {
+            s.menu_search.clear();
+            s.menu_selected_idx = 0;
+            s.menu_keyboard_active = false;
+            s.menu_nav.set_scroll_offset(0);
+            cx.notify();
+        });
+    }
+
+    fn apply_menu_scroll_offset(
+        &mut self,
+        next: usize,
+        max_scroll: usize,
+        visible_rows: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let clamped = next.min(max_scroll);
+        self.model.update(cx, |s, cx| {
+            if clamped != s.menu_nav.scroll_offset() {
+                s.menu_nav.set_scroll_offset(clamped);
+                if s.menu_keyboard_active && visible_rows > 0 {
+                    let end = clamped + visible_rows - 1;
+                    s.menu_selected_idx = s.menu_selected_idx.clamp(clamped, end);
+                }
+                cx.notify();
+            }
+        });
+    }
+
+    fn on_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let key = ev.keystroke.key.as_str();
+        match key {
+            "escape" => {
+                let clear_only = {
+                    let st = self.model.read(cx);
+                    matches!(st.popover, PopoverMode::RenkuMenu { .. }) && !st.menu_search.is_empty()
+                };
+                if clear_only {
+                    self.clear_menu_search(cx);
+                    return;
+                }
+                self.search_caret.disarm();
+                self.menu_scroll_drag = None;
+                self.model.update(cx, |s, cx| {
+                    let _ = s.hover_ctrl.dismiss();
+                    s.hide_popover(cx);
+                });
+            }
+            "backspace" => {
+                let mut mutated_search = false;
+                self.model.update(cx, |s, cx| {
+                    if let PopoverMode::RenkuMenu { section, .. } = s.popover {
+                        if !s.menu_search.is_empty() {
+                            s.menu_search.pop();
+                            s.menu_selected_idx = 0;
+                            if s.menu_search.trim().is_empty() {
+                                s.menu_keyboard_active = false;
+                            }
+                            s.menu_nav.set_scroll_offset(0);
+                            mutated_search = true;
+                            cx.notify();
+                        } else if section != MenuSection::Position {
+                            s.close_menu_folder(section, cx);
+                        }
+                    }
+                });
+                if mutated_search {
+                    self.search_caret.reset();
+                }
+            }
+            "left" => {
+                self.model.update(cx, |s, cx| {
+                    if let PopoverMode::RenkuMenu { section, .. } = s.popover
+                        && s.menu_search.is_empty()
+                        && section != MenuSection::Position
+                    {
+                        s.menu_selected_idx = 0;
+                        s.close_menu_folder(section, cx);
+                    }
+                });
+            }
+            "right" => {
+                self.model.update(cx, |s, cx| {
+                    if let PopoverMode::RenkuMenu { section, .. } = s.popover
+                        && s.menu_search.is_empty()
+                        && s.menu_keyboard_active
+                        && section != MenuSection::Position
+                        && let Some((name, _, true)) = s.resolve_selected_menu_row(section)
+                    {
+                        s.menu_selected_idx = 0;
+                        s.open_menu_folder(section, name, None, cx);
+                    }
+                });
+            }
+            "up" | "down" => {
+                let move_down = key == "down";
+                self.model.update(cx, |s, cx| {
+                    if let PopoverMode::RenkuMenu { section, .. } = s.popover
+                        && section != MenuSection::Position
+                    {
+                        let pane = s.prepare_active_menu_pane(section);
+                        if pane.total_entries == 0 {
+                            return;
+                        }
+                        let was_active = s.menu_has_active_selection();
+                        s.menu_keyboard_active = true;
+                        let next = if !was_active {
+                            if move_down {
+                                pane.scroll_offset.min(pane.total_entries - 1)
+                            } else {
+                                (pane.scroll_offset + pane.rows.len())
+                                    .saturating_sub(1)
+                                    .min(pane.total_entries - 1)
+                            }
+                        } else {
+                            let cur = s.menu_selected_idx.min(pane.total_entries - 1);
+                            if move_down {
+                                (cur + 1).min(pane.total_entries - 1)
+                            } else {
+                                cur.saturating_sub(1)
+                            }
+                        };
+                        s.menu_selected_idx = next;
+                        let scroll = s.menu_nav.scroll_offset();
+                        if next < scroll {
+                            s.menu_nav.set_scroll_offset(next);
+                        } else if next >= scroll + pane.visible_rows {
+                            s.menu_nav
+                                .set_scroll_offset(next + 1 - pane.visible_rows);
+                        }
+                        cx.notify();
+                    }
+                });
+            }
+            "enter" | "return" => {
+                self.model.update(cx, |s, cx| {
+                    if let PopoverMode::RenkuMenu { section, .. } = s.popover
+                        && section != MenuSection::Position
+                        && s.menu_has_active_selection()
+                        && let Some((name, path, is_folder)) =
+                            s.resolve_selected_menu_row(section)
+                    {
+                        if is_folder {
+                            s.menu_selected_idx = 0;
+                            s.open_menu_folder(section, name, None, cx);
+                        } else {
+                            let _ = bridge::launch_path(&path);
+                            s.hide_popover(cx);
+                        }
+                    }
+                });
+            }
+            _ => {
+                let mods = ev.keystroke.modifiers;
+                if mods.control || mods.alt || mods.platform {
+                    return;
+                }
+                if let Some(ch_str) = ev.keystroke.key_char.as_deref() {
+                    let valid: String = ch_str
+                        .chars()
+                        .filter(|&c| !is_unsafe_ui_char(c))
+                        .take(48)
+                        .collect();
+                    if valid.is_empty() {
+                        return;
+                    }
+                    let mut typed = false;
+                    self.model.update(cx, |s, cx| {
+                        if let PopoverMode::RenkuMenu {
+                            ref mut section, ..
+                        } = s.popover
+                        {
+                            if s.menu_search.is_empty() && valid.trim().is_empty() {
+                                return;
+                            }
+                            if *section == MenuSection::Position {
+                                *section = MenuSection::Applications;
+                            }
+                            let remaining = 48usize.saturating_sub(s.menu_search.chars().count());
+                            if remaining > 0 {
+                                let to_add: String = valid.chars().take(remaining).collect();
+                                s.menu_search.push_str(&to_add);
+                                s.menu_selected_idx = 0;
+                                s.menu_keyboard_active = true;
+                                s.menu_nav.set_scroll_offset(0);
+                                typed = true;
+                                cx.notify();
+                            }
+                        }
+                    });
+                    if typed {
+                        self.search_caret.reset();
+                    }
+                }
+            }
         }
     }
 
@@ -242,13 +486,14 @@ impl PopoverView {
                     );
                 }
 
+                let (close_btn, close_icon) = mm.preview_close_button_size();
                 titlebar = titlebar.child(
                     div()
                         .id(("db-prev-close", tok_id))
                         .cursor_pointer()
-                        .w(px(16.0))
-                        .h(px(16.0))
-                        .rounded(px(4.0))
+                        .w(px(close_btn))
+                        .h(px(close_btn))
+                        .rounded(px((4.0 * mm.scale).round()))
                         .hover(|s| s.bg(rgba(rgb_alpha(RUBY_BADGE_HEX, 0.85))))
                         .flex()
                         .items_center()
@@ -264,9 +509,13 @@ impl PopoverView {
                             }
                         })
                         .child(
-                            img(deskbar_icon_image(DeskbarIcon::Close, 10, tab_fg))
-                                .w(px(10.0))
-                                .h(px(10.0)),
+                            img(deskbar_icon_image(
+                                DeskbarIcon::Close,
+                                close_icon as u32,
+                                tab_fg,
+                            ))
+                            .w(px(close_icon))
+                            .h(px(close_icon)),
                         ),
                 );
 
@@ -352,18 +601,20 @@ impl PopoverView {
         if total_pages > 1 {
             let prev_enabled = cur_page > 0;
             let next_enabled = cur_page + 1 < total_pages;
+            let (page_btn, page_icon) = mm.preview_page_button_size();
+            let page_r = (4.0 * mm.scale).round();
             footer = footer.child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(4.0))
+                    .gap(px((4.0 * mm.scale).round()))
                     .child(
                         div()
                             .id("db-prev-page-left")
-                            .w(px(22.0))
-                            .h(px(22.0))
-                            .rounded(px(4.0))
+                            .w(px(page_btn))
+                            .h(px(page_btn))
+                            .rounded(px(page_r))
                             .when(prev_enabled, |d| {
                                 let m = self.model.clone();
                                 d.cursor_pointer()
@@ -381,11 +632,11 @@ impl PopoverView {
                             .child(
                                 img(deskbar_icon_image(
                                     DeskbarIcon::ChevronLeft,
-                                    12,
+                                    page_icon as u32,
                                     if prev_enabled { p.text } else { p.dim_icon },
                                 ))
-                                .w(px(12.0))
-                                .h(px(12.0)),
+                                .w(px(page_icon))
+                                .h(px(page_icon)),
                             ),
                     )
                     .child(
@@ -401,9 +652,9 @@ impl PopoverView {
                     .child(
                         div()
                             .id("db-prev-page-right")
-                            .w(px(22.0))
-                            .h(px(22.0))
-                            .rounded(px(4.0))
+                            .w(px(page_btn))
+                            .h(px(page_btn))
+                            .rounded(px(page_r))
                             .when(next_enabled, |d| {
                                 let m = self.model.clone();
                                 d.cursor_pointer()
@@ -421,11 +672,11 @@ impl PopoverView {
                             .child(
                                 img(deskbar_icon_image(
                                     DeskbarIcon::ChevronRight,
-                                    12,
+                                    page_icon as u32,
                                     if next_enabled { p.text } else { p.dim_icon },
                                 ))
-                                .w(px(12.0))
-                                .h(px(12.0)),
+                                .w(px(page_icon))
+                                .h(px(page_icon)),
                             ),
                     ),
             );
@@ -516,6 +767,7 @@ impl PopoverView {
         mm: MenuMetrics,
         menu_h: f32,
         labels: &MenuPaneLabels,
+        cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let icon_u32 = mm.icon_size as u32;
         let chevron_u32 = (mm.small_icon_size - 1.0).max(12.0) as u32;
@@ -618,13 +870,42 @@ impl PopoverView {
                 div()
                     .flex_1()
                     .w_full()
-                    .py(px(24.0))
+                    .py(px((24.0 * mm.scale).round()))
                     .flex()
+                    .flex_col()
                     .items_center()
                     .justify_center()
-                    .text_size(px(mm.item_font))
-                    .text_color(rgb(p.subtext))
-                    .child(SharedString::from(empty_msg)),
+                    .gap(px((10.0 * mm.scale).round()))
+                    .child(
+                        div()
+                            .text_size(px(mm.item_font))
+                            .text_color(rgb(p.subtext))
+                            .child(SharedString::from(empty_msg)),
+                    )
+                    .when(search_active && interactive, |d| {
+                        d.child(
+                            div()
+                                .id(("db-menu-empty-clear", pane_tag))
+                                .cursor_pointer()
+                                .px(px((12.0 * mm.scale).round()))
+                                .py(px((5.0 * mm.scale).round()))
+                                .rounded(px((5.0 * mm.scale).round()))
+                                .bg(rgba(p.pill_bg_rgba))
+                                .border_1()
+                                .border_color(rgb(p.card_border))
+                                .hover(|s| s.bg(rgba(p.btn_hover_rgba)))
+                                .text_size(px(mm.search_font))
+                                .text_color(rgb(p.text))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.clear_menu_search(cx);
+                                    }),
+                                )
+                                .child(SharedString::from(labels.clear_search.clone())),
+                        )
+                    }),
             );
         } else {
             for (idx, entry) in pane.rows.iter().enumerate() {
@@ -869,26 +1150,82 @@ impl PopoverView {
                 pane.scroll_offset,
                 track_h,
             );
-            let bar_w = (5.0 * mm.scale).round().clamp(5.0, 8.0);
+            let bar_w = (7.0 * mm.scale).round().clamp(7.0, 10.0);
             let bar_r = (bar_w * 0.5).ceil();
+            let travel_px = (track_h * (1.0 - thumb_frac)).max(1.0);
+            let cur_offset = pane.scroll_offset;
+            let page_step = pane.visible_rows.max(1);
+
+            let mut top_track = div().w_full().h(relative(top_frac)).flex_shrink_0();
+            let mut thumb = div()
+                .id(("db-menu-scroll-thumb", pane_tag))
+                .w_full()
+                .h(relative(thumb_frac))
+                .rounded(px(bar_r))
+                .bg(rgb(p.subtext))
+                .flex_shrink_0();
+            let mut bottom_track = div().w_full().flex_1();
+
+            if interactive {
+                top_track = top_track.cursor_pointer().on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.apply_menu_scroll_offset(
+                            cur_offset.saturating_sub(page_step),
+                            max_scroll,
+                            visible_rows,
+                            cx,
+                        );
+                    }),
+                );
+                thumb = thumb
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(p.text)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            let anchor_y: f32 = ev.position.y.into();
+                            if anchor_y.is_finite() {
+                                this.menu_scroll_drag = Some(MenuScrollDrag {
+                                    anchor_y,
+                                    anchor_offset: cur_offset,
+                                    travel_px,
+                                    max_scroll,
+                                    visible_rows,
+                                });
+                            }
+                        }),
+                    );
+                bottom_track = bottom_track.cursor_pointer().on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.apply_menu_scroll_offset(
+                            cur_offset.saturating_add(page_step),
+                            max_scroll,
+                            visible_rows,
+                            cx,
+                        );
+                    }),
+                );
+            }
+
             scroll_wrap = scroll_wrap.child(
                 div()
-                    .relative()
+                    .id(("db-menu-scrollbar", pane_tag))
                     .w(px(bar_w))
                     .h_full()
                     .rounded(px(bar_r))
                     .bg(rgba(p.btn_hover_rgba))
+                    .flex()
+                    .flex_col()
                     .flex_shrink_0()
-                    .child(
-                        div()
-                            .absolute()
-                            .top(relative(top_frac))
-                            .left(px(0.0))
-                            .w(px(bar_w))
-                            .h(relative(thumb_frac))
-                            .rounded(px(bar_r))
-                            .bg(rgb(p.subtext)),
-                    ),
+                    .overflow_hidden()
+                    .child(top_track)
+                    .child(thumb)
+                    .child(bottom_track),
             );
         }
 
@@ -958,6 +1295,7 @@ impl PopoverView {
                 empty_folder: st.catalog.tr("Empty folder").to_string(),
                 empty_recent: st.catalog.tr("No recent items").to_string(),
                 no_results: st.catalog.tr("No matches").to_string(),
+                clear_search: st.catalog.tr("Clear Search").to_string(),
             };
             let pos_labels: Vec<(DeskbarPosition, String)> = DeskbarPosition::ALL
                 .iter()
@@ -1121,6 +1459,62 @@ impl PopoverView {
             .overflow_hidden();
 
         if section != MenuSection::Position {
+            let caret_visible = self.search_caret.is_visible();
+            let caret_h = mm.search_font + 2.0;
+            let search_content = if menu_search.is_empty() {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .child(
+                        div()
+                            .id("db-menu-search-caret")
+                            .flex_shrink_0()
+                            .w(px(1.5))
+                            .h(px(caret_h))
+                            .mr(px(2.0))
+                            .when(caret_visible, |c| c.bg(rgb(p.text))),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(mm.search_font))
+                            .text_color(rgb(p.subtext))
+                            .child(SharedString::from(tr_search)),
+                    )
+            } else {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(mm.search_font))
+                            .text_color(rgb(p.text))
+                            .child(SharedString::from(menu_search.clone())),
+                    )
+                    .child(
+                        div()
+                            .id("db-menu-search-caret")
+                            .flex_shrink_0()
+                            .w(px(1.5))
+                            .h(px(caret_h))
+                            .ml(px(1.0))
+                            .when(caret_visible, |c| c.bg(rgb(p.text))),
+                    )
+            };
+
             let mut search_bar = div()
                 .id("db-menu-search-bar")
                 .w_full()
@@ -1149,48 +1543,37 @@ impl PopoverView {
                     .h(px(mm.small_icon_size))
                     .flex_shrink_0(),
                 )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_size(px(mm.search_font))
-                        .text_color(rgb(if search_active { p.text } else { p.subtext }))
-                        .child(SharedString::from(if search_active {
-                            menu_search.clone()
-                        } else {
-                            tr_search
-                        })),
-                );
+                .child(search_content);
 
             if search_active {
-                let m_clr = self.model.clone();
+                let (clear_btn, clear_icon) = mm.search_clear_button_size();
                 search_bar = search_bar.child(
                     div()
                         .id("db-menu-search-clear")
                         .cursor_pointer()
-                        .w(px(16.0))
-                        .h(px(16.0))
-                        .rounded(px(4.0))
+                        .w(px(clear_btn))
+                        .h(px(clear_btn))
+                        .rounded(px((4.0 * mm.scale).round()))
                         .hover(|s| s.bg(rgba(p.btn_hover_rgba)))
                         .flex()
                         .items_center()
                         .justify_center()
                         .flex_shrink_0()
-                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                            cx.stop_propagation();
-                            m_clr.update(cx, |s, cx| {
-                                s.menu_search.clear();
-                                s.menu_selected_idx = 0;
-                                s.menu_nav.set_scroll_offset(0);
-                                cx.notify();
-                            });
-                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.clear_menu_search(cx);
+                            }),
+                        )
                         .child(
-                            img(deskbar_icon_image(DeskbarIcon::Close, 10, p.subtext))
-                                .w(px(10.0))
-                                .h(px(10.0)),
+                            img(deskbar_icon_image(
+                                DeskbarIcon::Close,
+                                clear_icon as u32,
+                                p.subtext,
+                            ))
+                            .w(px(clear_icon))
+                            .h(px(clear_icon)),
                         ),
                 );
             }
@@ -1258,6 +1641,7 @@ impl PopoverView {
             }
             body = body.child(pos_grid);
 
+            let tog = mm.toggle_switch_metrics();
             let make_toggle =
                 |id: &'static str, label: String, checked: bool, on_click: Box<dyn Fn(&mut App)>| {
                     let track_col = if checked { RENKU_BLUE_HEX } else { p.dim_icon };
@@ -1285,24 +1669,28 @@ impl PopoverView {
                         )
                         .child(
                             div()
-                                .w(px(30.0))
-                                .h(px(16.0))
-                                .rounded(px(8.0))
+                                .w(px(tog.track_w))
+                                .h(px(tog.track_h))
+                                .rounded(px(tog.track_h * 0.5))
                                 .bg(rgb(track_col))
                                 .flex()
                                 .items_center()
-                                .px(px(2.0))
+                                .px(px(tog.pad))
                                 .child(
                                     div()
-                                        .w(px(12.0))
-                                        .h(px(12.0))
-                                        .rounded(px(6.0))
+                                        .w(px(tog.knob))
+                                        .h(px(tog.knob))
+                                        .rounded(px(tog.knob * 0.5))
                                         .bg(rgb(0xFFFFFF))
                                         .animated(
                                             (ElementId::from(id), "knob"),
                                             Motion::snappy(),
                                         )
-                                        .offset_x(if checked { 14.0 } else { 0.0 }),
+                                        .offset_x(if checked {
+                                            tog.active_offset_x
+                                        } else {
+                                            0.0
+                                        }),
                                 )
                                 .animate_bg(
                                     (ElementId::from(id), "track"),
@@ -1407,6 +1795,7 @@ impl PopoverView {
                 mm,
                 menu_h,
                 &pane_labels,
+                cx,
             );
             if let Some((pose, out_pane)) = slide_render {
                 let outgoing_el = self.build_menu_pane(
@@ -1420,6 +1809,7 @@ impl PopoverView {
                     mm,
                     menu_h,
                     &pane_labels,
+                    cx,
                 );
                 body = body.child(
                     div()
@@ -1655,11 +2045,12 @@ impl PopoverView {
                         .child(SharedString::from(label)),
                 )
                 .when_some(checked, |d, on| {
+                    let dot = mm.status_dot_size();
                     d.child(
                         div()
-                            .w(px(8.0))
-                            .h(px(8.0))
-                            .rounded(px(4.0))
+                            .w(px(dot))
+                            .h(px(dot))
+                            .rounded(px(dot * 0.5))
                             .bg(rgb(if on { RENKU_BLUE_HEX } else { p.dim_icon })),
                     )
                 })
@@ -2121,6 +2512,16 @@ impl Render for PopoverView {
         };
 
         let is_hidden = matches!(mode, PopoverMode::Hidden);
+        let search_visible = is_renku_menu_search_visible(&mode);
+        if search_visible && !self.was_search_visible {
+            self.search_caret.reset();
+        }
+        self.was_search_visible = search_visible;
+        if !search_visible {
+            self.menu_scroll_drag = None;
+        }
+        self.search_caret.ensure(search_visible, cx);
+
         if !is_hidden && !self.focus_handle.is_focused(window) {
             window.focus(&self.focus_handle, cx);
             if want_os_focus {
@@ -2143,7 +2544,6 @@ impl Render for PopoverView {
             pose
         };
 
-        let m_key = self.model.clone();
         let content: gpui::AnyElement = match mode {
             PopoverMode::Hidden => div().size_full().into_any_element(),
             PopoverMode::WindowPreview(c) => self.render_window_preview(c, cx),
@@ -2179,167 +2579,48 @@ impl Render for PopoverView {
             .size_full()
             .when(!is_hidden, |d| d.bg(rgb(popover_bg)))
             .overflow_hidden()
-            .on_key_down(move |ev: &KeyDownEvent, _, cx| {
-                let key = ev.keystroke.key.as_str();
-                match key {
-                    "escape" => {
-                        m_key.update(cx, |s, cx| {
-                            if matches!(s.popover, PopoverMode::RenkuMenu { .. })
-                                && !s.menu_search.is_empty()
-                            {
-                                s.menu_search.clear();
-                                s.menu_selected_idx = 0;
-                                s.menu_keyboard_active = false;
-                                s.menu_nav.set_scroll_offset(0);
-                                cx.notify();
-                                return;
-                            }
-                            let _ = s.hover_ctrl.dismiss();
-                            s.hide_popover(cx);
-                        });
-                    }
-                    "backspace" => {
-                        m_key.update(cx, |s, cx| {
-                            if let PopoverMode::RenkuMenu { section, .. } = s.popover {
-                                if !s.menu_search.is_empty() {
-                                    s.menu_search.pop();
-                                    s.menu_selected_idx = 0;
-                                    if s.menu_search.trim().is_empty() {
-                                        s.menu_keyboard_active = false;
-                                    }
-                                    s.menu_nav.set_scroll_offset(0);
-                                    cx.notify();
-                                } else if section != MenuSection::Position {
-                                    s.close_menu_folder(section, cx);
-                                }
-                            }
-                        });
-                    }
-                    "left" => {
-                        m_key.update(cx, |s, cx| {
-                            if let PopoverMode::RenkuMenu { section, .. } = s.popover
-                                && s.menu_search.is_empty()
-                                && section != MenuSection::Position
-                            {
-                                s.menu_selected_idx = 0;
-                                s.close_menu_folder(section, cx);
-                            }
-                        });
-                    }
-                    "right" => {
-                        m_key.update(cx, |s, cx| {
-                            if let PopoverMode::RenkuMenu { section, .. } = s.popover
-                                && s.menu_search.is_empty()
-                                && s.menu_keyboard_active
-                                && section != MenuSection::Position
-                                && let Some((name, _, true)) = s.resolve_selected_menu_row(section)
-                            {
-                                s.menu_selected_idx = 0;
-                                s.open_menu_folder(section, name, None, cx);
-                            }
-                        });
-                    }
-                    "up" | "down" => {
-                        let move_down = key == "down";
-                        m_key.update(cx, |s, cx| {
-                            if let PopoverMode::RenkuMenu { section, .. } = s.popover
-                                && section != MenuSection::Position
-                            {
-                                let pane = s.prepare_active_menu_pane(section);
-                                if pane.total_entries == 0 {
-                                    return;
-                                }
-                                let was_active = s.menu_has_active_selection();
-                                s.menu_keyboard_active = true;
-                                let next = if !was_active {
-                                    if move_down {
-                                        pane.scroll_offset.min(pane.total_entries - 1)
-                                    } else {
-                                        (pane.scroll_offset + pane.rows.len())
-                                            .saturating_sub(1)
-                                            .min(pane.total_entries - 1)
-                                    }
-                                } else {
-                                    let cur = s.menu_selected_idx.min(pane.total_entries - 1);
-                                    if move_down {
-                                        (cur + 1).min(pane.total_entries - 1)
-                                    } else {
-                                        cur.saturating_sub(1)
-                                    }
-                                };
-                                s.menu_selected_idx = next;
-                                let scroll = s.menu_nav.scroll_offset();
-                                if next < scroll {
-                                    s.menu_nav.set_scroll_offset(next);
-                                } else if next >= scroll + pane.visible_rows {
-                                    s.menu_nav.set_scroll_offset(
-                                        next + 1 - pane.visible_rows,
-                                    );
-                                }
-                                cx.notify();
-                            }
-                        });
-                    }
-                    "enter" | "return" => {
-                        m_key.update(cx, |s, cx| {
-                            if let PopoverMode::RenkuMenu { section, .. } = s.popover
-                                && section != MenuSection::Position
-                                && s.menu_has_active_selection()
-                                && let Some((name, path, is_folder)) =
-                                    s.resolve_selected_menu_row(section)
-                            {
-                                if is_folder {
-                                    s.menu_selected_idx = 0;
-                                    s.open_menu_folder(section, name, None, cx);
-                                } else {
-                                    let _ = bridge::launch_path(&path);
-                                    s.hide_popover(cx);
-                                }
-                            }
-                        });
-                    }
-                    _ => {
-                        let mods = ev.keystroke.modifiers;
-                        if mods.control || mods.alt || mods.platform {
-                            return;
-                        }
-                        if let Some(ch_str) = ev.keystroke.key_char.as_deref() {
-                            let valid: String = ch_str
-                                .chars()
-                                .filter(|&c| !is_unsafe_ui_char(c))
-                                .take(48)
-                                .collect();
-                            if valid.is_empty() {
-                                return;
-                            }
-                            m_key.update(cx, |s, cx| {
-                                if let PopoverMode::RenkuMenu {
-                                    ref mut section, ..
-                                } = s.popover
-                                {
-                                    if s.menu_search.is_empty() && valid.trim().is_empty() {
-                                        return;
-                                    }
-                                    if *section == MenuSection::Position {
-                                        *section = MenuSection::Applications;
-                                    }
-                                    let remaining =
-                                        48usize.saturating_sub(s.menu_search.chars().count());
-                                    if remaining > 0 {
-                                        let to_add: String =
-                                            valid.chars().take(remaining).collect();
-                                        s.menu_search.push_str(&to_add);
-                                        s.menu_selected_idx = 0;
-                                        s.menu_keyboard_active = true;
-                                        s.menu_nav.set_scroll_offset(0);
-                                        cx.notify();
-                                    }
-                                }
-                            });
-                        }
-                    }
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                let Some(drag) = this.menu_scroll_drag else {
+                    return;
+                };
+                if ev.pressed_button != Some(MouseButton::Left) {
+                    this.menu_scroll_drag = None;
+                    return;
                 }
-            })
+                let mouse_y: f32 = ev.position.y.into();
+                if !mouse_y.is_finite()
+                    || !drag.travel_px.is_finite()
+                    || drag.max_scroll == 0
+                    || drag.travel_px <= 1.0
+                {
+                    return;
+                }
+                let dy = mouse_y - drag.anchor_y;
+                let scaled = ((dy / drag.travel_px) * (drag.max_scroll as f32)).round();
+                let delta = if scaled.is_finite() {
+                    scaled.clamp(isize::MIN as f32, isize::MAX as f32) as isize
+                } else {
+                    0
+                };
+                let next = drag
+                    .anchor_offset
+                    .saturating_add_signed(delta)
+                    .min(drag.max_scroll);
+                this.apply_menu_scroll_offset(next, drag.max_scroll, drag.visible_rows, cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| {
+                    this.menu_scroll_drag = None;
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| {
+                    this.menu_scroll_drag = None;
+                }),
+            )
+            .on_key_down(cx.listener(Self::on_key_down))
             .child(body)
     }
 }

@@ -23,6 +23,16 @@ const MAX_INSPECTED_ENTRIES: usize = 8192;
 /// Duration of the horizontal folder drill-down slide transition (seconds).
 pub const MENU_SLIDE_DURATION_SECS: f32 = 0.18;
 
+/// Scaled toggle-switch track and knob geometry derived from [`MenuMetrics`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ToggleSwitchMetrics {
+    pub track_w: f32,
+    pub track_h: f32,
+    pub pad: f32,
+    pub knob: f32,
+    pub active_offset_x: f32,
+}
+
 /// Dynamic typography and geometry metrics for RenkuDeskbar menus and popovers,
 /// derived from the live system plain/menu font size (`be_plain_font->Size()`,
 /// which `app_server` scales automatically on HiDPI displays — e.g. `12 px` at
@@ -182,6 +192,48 @@ impl MenuMetrics {
         let h = (rows as f32 * (self.context_row_h + 2.0) + extra)
             .clamp((56.0 * self.scale).round(), (362.0 * self.scale).round());
         (w, h)
+    }
+
+    /// Scaled `(button_dim, icon_dim)` for the preview card close `×` button.
+    pub fn preview_close_button_size(&self) -> (f32, f32) {
+        let btn = (16.0 * self.scale).round().clamp(16.0, 26.0);
+        let icon = (10.0 * self.scale).round().clamp(10.0, 16.0);
+        (btn, icon)
+    }
+
+    /// Scaled `(button_dim, icon_dim)` for the preview footer pagination buttons.
+    pub fn preview_page_button_size(&self) -> (f32, f32) {
+        let btn = (22.0 * self.scale).round().clamp(22.0, 36.0);
+        let icon = (12.0 * self.scale).round().clamp(12.0, 20.0);
+        (btn, icon)
+    }
+
+    /// Scaled `(button_dim, icon_dim)` for the RenkuMenu search clear `×` button.
+    pub fn search_clear_button_size(&self) -> (f32, f32) {
+        let btn = (16.0 * self.scale).round().clamp(16.0, 28.0);
+        let icon = (10.0 * self.scale).round().clamp(10.0, 16.0);
+        (btn, icon)
+    }
+
+    /// Scaled toggle-switch track, padding, knob, and active offset geometry.
+    pub fn toggle_switch_metrics(&self) -> ToggleSwitchMetrics {
+        let pad = (2.0 * self.scale).round().clamp(2.0, 4.0);
+        let knob = (12.0 * self.scale).round().clamp(12.0, 20.0);
+        let track_h = knob + 2.0 * pad;
+        let track_w = (30.0 * self.scale).round().clamp(30.0, 50.0);
+        let active_offset_x = (track_w - knob - 2.0 * pad).max(0.0);
+        ToggleSwitchMetrics {
+            track_w,
+            track_h,
+            pad,
+            knob,
+            active_offset_x,
+        }
+    }
+
+    /// Scaled status indicator dot diameter (e.g., clock menu checkmarks).
+    pub fn status_dot_size(&self) -> f32 {
+        (8.0 * self.scale).round().clamp(8.0, 14.0)
     }
 }
 
@@ -1324,5 +1376,34 @@ mod tests {
         assert!(w_small <= 640.0 - 32.0);
         assert!(h_small <= 480.0 - 80.0);
         assert!(w_small >= 320.0 && h_small >= 320.0);
+    }
+
+    #[test]
+    fn menu_metrics_popover_controls_preserve_1x_and_scale_proportionally_at_18pt() {
+        let m1 = MenuMetrics::from_font_size(12.0);
+        assert_eq!(m1.preview_close_button_size(), (16.0, 10.0));
+        assert_eq!(m1.preview_page_button_size(), (22.0, 12.0));
+        assert_eq!(m1.search_clear_button_size(), (16.0, 10.0));
+        assert_eq!(m1.status_dot_size(), 8.0);
+        let t1 = m1.toggle_switch_metrics();
+        assert_eq!(t1.track_w, 30.0);
+        assert_eq!(t1.track_h, 16.0);
+        assert_eq!(t1.pad, 2.0);
+        assert_eq!(t1.knob, 12.0);
+        assert_eq!(t1.active_offset_x, 14.0);
+
+        let m15 = MenuMetrics::from_font_size(18.0);
+        assert_eq!(m15.preview_close_button_size(), (24.0, 15.0));
+        assert_eq!(m15.preview_page_button_size(), (33.0, 18.0));
+        assert_eq!(m15.search_clear_button_size(), (24.0, 15.0));
+        assert_eq!(m15.status_dot_size(), 12.0);
+        let t15 = m15.toggle_switch_metrics();
+        assert_eq!(t15.track_w, 45.0);
+        assert_eq!(t15.track_h, 24.0);
+        assert_eq!(t15.pad, 3.0);
+        assert_eq!(t15.knob, 18.0);
+        assert_eq!(t15.active_offset_x, 21.0);
+        assert_eq!(t15.pad * 2.0 + t15.knob + t15.active_offset_x, t15.track_w);
+        assert!(t15.track_h < m15.context_row_h);
     }
 }
